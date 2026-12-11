@@ -1,0 +1,16 @@
+node_modules/
+dist/
+cdk.out/
+*.tsbuildinfo
+.env
+.env.*
+*.log
+.DS_Store
+# 部署输出（含环境地址，不含密钥）
+/outputs.json
+# 本地联调临时目录
+/.dev/
+# CDK 上下文缓存（含账号 ID，由 deploy.sh 重新生成）
+cdk.context.json
+# 部署参数（由 deploy.sh 维护，随环境而不同）
+/deploy.config.json

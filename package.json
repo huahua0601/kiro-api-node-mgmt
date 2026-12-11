@@ -1,0 +1,27 @@
+{
+  "name": "kiro-api-node-mgmt",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AIClient2API 节点与 Kiro 账号管理系统（AWS Serverless 控制面 + EC2 节点）",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build": "npm run build -w @kiro-mgmt/agent && npm run build -w @kiro-mgmt/web",
+    "synth": "npm run synth -w @kiro-mgmt/infra",
+    "deploy": "bash scripts/deploy.sh",
+    "publish-image": "bash scripts/publish-image.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

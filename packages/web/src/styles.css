@@ -1,0 +1,293 @@
+:root {
+  --mono-font: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --panel-bg: #f6f8fa;
+  --panel-border: #e5e7eb;
+  --header-height: 56px;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #f5f6f8;
+}
+
+.mono {
+  font-family: var(--mono-font);
+  font-size: 0.92em;
+}
+
+.full-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+/* ───────── 整体布局 ───────── */
+
+.app-layout {
+  min-height: 100vh;
+}
+
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid #eef0f3;
+}
+
+.app-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: rgba(0, 0, 0, 0.88);
+  font-size: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.app-brand img {
+  display: block;
+  border-radius: 6px;
+}
+
+.app-user {
+  display: inline-block;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  color: rgba(0, 0, 0, 0.65);
+}
+
+.app-header .app-user-caret {
+  font-size: 10px;
+  color: rgba(0, 0, 0, 0.45);
+}
+
+.app-sider {
+  position: sticky;
+  top: var(--header-height);
+  align-self: flex-start;
+  height: calc(100vh - var(--header-height));
+  border-inline-end: 1px solid #eef0f3;
+}
+
+.app-content {
+  min-width: 0;
+  padding: 20px 24px 40px;
+}
+
+.page-header {
+  margin-bottom: 16px;
+}
+
+@media (max-width: 576px) {
+  .app-content {
+    padding: 16px 12px 32px;
+  }
+
+  .app-user {
+    display: none;
+  }
+}
+
+/* ───────── 通用小组件 ───────── */
+
+.copyable {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+}
+
+.copyable > .mono {
+  overflow-wrap: anywhere;
+}
+
+.code-block {
+  position: relative;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 10px 40px 10px 12px;
+  overflow-x: auto;
+  font-family: var(--mono-font);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+.code-block-copy {
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 4px;
+}
+
+.json-view {
+  margin: 0;
+  padding: 12px;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  font-family: var(--mono-font);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: start;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.plain-list {
+  margin: 0;
+  padding-inline-start: 18px;
+}
+
+.event-message {
+  overflow-wrap: anywhere;
+}
+
+/* ───────── 概览 ───────── */
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.stat-link {
+  display: block;
+}
+
+/* ───────── 账号用量 ───────── */
+
+.usage-cell {
+  min-width: 150px;
+  max-width: 220px;
+}
+
+.usage-cell .ant-progress {
+  display: block;
+  margin: 0;
+  line-height: 1;
+}
+
+.usage-details {
+  max-width: 360px;
+}
+
+/* ───────── 节点日志 ───────── */
+
+.log-view {
+  height: 520px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  overflow: auto;
+  background: #0f172a;
+  border-radius: 6px;
+  color: #e2e8f0;
+  font-family: var(--mono-font);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.log-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.log-ts {
+  margin-inline-end: 10px;
+  color: #94a3b8;
+}
+
+.log-empty {
+  padding: 24px 0;
+  color: #94a3b8;
+  text-align: center;
+}
+
+/* ───────── 登录 ───────── */
+
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 400px;
+}
+
+.login-brand {
+  margin-bottom: 20px;
+  text-align: center;
+}
+
+.login-brand img {
+  border-radius: 10px;
+}
+
+.login-qr {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 16px;
+}
+
+/* ───────── 导入账号 ───────── */
+
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px dashed #d9d9d9;
+  border-radius: 6px;
+}
+
+.device-login {
+  text-align: center;
+}
+
+.device-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0 16px;
+  font-family: var(--mono-font);
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: 4px;
+}
+
+/* ───────── 设置 ───────── */
+
+.settings-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  padding: 12px 0;
+  background: #f5f6f8;
+}

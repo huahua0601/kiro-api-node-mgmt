@@ -1,0 +1,61 @@
+# 放到 AIClient2API 仓库的 .github/workflows/publish-ecr.yml。
+# VERSION 文件变化（或手动触发）时构建多架构镜像并推送到本系统的 ECR 仓库。
+#
+# 使用前：
+#   1. 用 `scripts/deploy.sh --github-repo <owner>/<repo>` 重新部署，创建供 GitHub Actions 扮演的角色，
+#      部署输出里的 GithubPublishRoleArn 即角色 ARN。
+#   2. 在 GitHub 仓库的 Settings → Secrets and variables → Actions → Variables 里添加：
+#        AWS_ROLE_ARN    上一步的角色 ARN
+#        AWS_REGION      例如 us-east-1
+#        ECR_REPOSITORY  ECR 仓库名（部署输出 EcrRepositoryUri 中 “/” 之后的部分）
+#   3. 在仓库的 Actions 页面启用工作流。
+name: Publish image to ECR
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # 用 OIDC 换取 AWS 临时凭证
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: meta
+        run: |
+          VERSION="$(tr -d '\n\r ' < VERSION)"
+          echo "tag=${VERSION}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
