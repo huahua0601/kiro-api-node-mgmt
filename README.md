@@ -64,6 +64,7 @@ scripts/publish-image.sh --ref main     # 构建 AIClient2API 镜像并推送到
 ```
 
 部署结束会输出管理台地址和统一出口地址，也可以在 `outputs.json` 里查看。区域取自 `AWS_REGION`，默认 `us-east-1`。
+镜像的构建与发布见下面的“AIClient2API 镜像打包”。
 
 `deploy.sh` 的可选参数（首次指定后记在 `deploy.config.json`，之后自动沿用）：
 
@@ -73,14 +74,138 @@ scripts/publish-image.sh --ref main     # 构建 AIClient2API 镜像并推送到
 | `--github-repo owner/repo` | 允许该仓库的 GitHub Actions 推送镜像，见 [docs/github-actions/publish-ecr.yml](docs/github-actions/publish-ecr.yml) |
 | `--stack-name` | 栈名，默认 `KiroNodeMgmt` |
 
-### 发布镜像
+## AIClient2API 镜像打包
 
-管理系统不负责构建镜像，只读取 ECR 仓库里已有的镜像。发布方式有两种：
+管理系统不构建镜像（没有使用 CodeBuild），只读取 ECR 仓库里已有的镜像。镜像在系统之外构建好再推送进来：
 
-1. **脚本**：`scripts/publish-image.sh --ref <分支|标签|提交>`。默认构建 `linux/amd64` 和 `linux/arm64` 两个平台，标签为 `<VERSION>-<提交短哈希>`。在 x86 机器上构建 arm64 需要 QEMU，脚本会在缺少时安装；只想构建本机架构可加 `--platform linux/amd64`。
-2. **GitHub Actions**（可选）：把 `docs/github-actions/publish-ecr.yml` 加到 AIClient2API 仓库，`VERSION` 变化时自动构建推送。
+```
+AIClient2API 源码（仓库自带的 Dockerfile）
+      │  scripts/publish-image.sh（本机）或 GitHub Actions
+      ▼
+docker buildx 多架构构建：linux/amd64 + linux/arm64
+      ▼
+ECR 仓库：标签 <VERSION>-<提交短哈希>，同时更新 latest
+      ▼
+管理台“镜像版本”：设为默认（新节点使用）或滚动升级（现有节点）
+      ▼
+节点按镜像摘要拉取并替换容器
+```
 
-节点按镜像摘要固定版本，重新推送同名标签不会影响已有节点。
+镜像直接用 AIClient2API 仓库自带的 `Dockerfile` 构建，不修改源码：第一阶段用 Go 编译 TLS sidecar，第二阶段是 `node:20-alpine` 上的应用本体。配置和账号凭据不打进镜像，节点运行时把本机的 `/var/lib/kiro-node/configs` 挂载为容器的 `/app/configs`，由节点代理写入。
+
+### 方式一：脚本打包（推荐）
+
+前置条件：
+
+- 栈已经部署（脚本从栈的输出 `EcrRepositoryUri` 读取仓库地址）。
+- 本机有 `git`、`aws` 命令行、Docker 及 buildx 插件。
+- 当前 AWS 身份可以读取栈输出并向该 ECR 仓库推送镜像。
+
+```bash
+scripts/publish-image.sh --ref main              # 构建 main 分支的最新提交
+scripts/publish-image.sh --ref <标签或提交哈希>   # 构建指定版本；提交哈希要写完整的 40 位
+scripts/publish-image.sh --src ../AIClient2API  # 用本地源码目录构建（例如带有未推送的改动）
+```
+
+脚本依次做这些事：
+
+1. 从栈输出取得 ECR 仓库地址。
+2. 把指定版本的源码浅克隆到临时目录（用 `--src` 时跳过）。
+3. 读取源码里的 `VERSION` 文件和提交短哈希，生成标签，例如 `3.6.6.3-fbe0240`。
+4. 目标平台包含非本机架构时，检查并安装 QEMU 模拟器。
+5. 创建（或复用）名为 `kiro-mgmt-builder` 的 buildx 构建器。
+6. 登录 ECR，构建全部平台并推送，同时更新 `latest` 标签。
+7. 输出镜像地址和摘要。
+
+| 选项 | 作用 | 默认值 |
+| --- | --- | --- |
+| `--ref <分支\|标签\|提交>` | 要构建的版本。提交要写完整哈希，短哈希无法获取 | `main` |
+| `--repo <git 地址>` | 源码仓库 | `https://github.com/huahua0601/AIClient2API.git` |
+| `--src <目录>` | 用本地源码目录构建，忽略 `--ref` 和 `--repo` | 无 |
+| `--platform <列表>` | 目标平台，逗号分隔 | `linux/amd64,linux/arm64` |
+| `--tag <标签>` | 镜像标签 | `<VERSION>-<提交短哈希>` |
+| `--no-latest` | 不更新 `latest` 标签 | 更新 |
+| `--stack-name <名称>` | 从哪个栈读取仓库地址 | `deploy.config.json` 里的栈名，否则 `KiroNodeMgmt` |
+| `--ecr <仓库地址>` | 直接指定 ECR 仓库地址，忽略 `--stack-name` | 无 |
+
+几点说明：
+
+- **跨架构构建较慢**。在 x86 机器上构建 arm64（或反过来）要经过 QEMU 模拟，一次完整构建可能需要十几分钟。只需要一种架构时用 `--platform linux/arm64` 或 `--platform linux/amd64`。
+- **架构要和节点匹配**。`t4g`、`m7g` 等 Graviton 规格需要 arm64，`t3`、`m6i` 等需要 amd64。镜像缺少节点的架构时，管理台会拒绝新建节点或升级。默认两种都构建，就不用关心这一点。
+- **QEMU 会改动本机**。安装通过特权容器 `tonistiigi/binfmt` 完成，只注册本机的 binfmt_misc 处理器。撤销用 `docker run --privileged --rm tonistiigi/binfmt --uninstall 'qemu-*'`。
+
+### 方式二：GitHub Actions 自动打包（可选）
+
+适合希望 AIClient2API 每次发版自动出镜像的情况。工作流在 `VERSION` 文件变化或手动触发时运行，通过 OIDC 换取 AWS 临时凭证，不需要在 GitHub 保存长期密钥。
+
+1. 重新部署并指定仓库：`scripts/deploy.sh --github-repo huahua0601/AIClient2API`。这会创建一个只允许该仓库的工作流扮演、只能读写这个 ECR 仓库的角色，角色 ARN 在部署输出的 `GithubPublishRoleArn` 里。账号里已有 GitHub OIDC 身份提供商时，加上 `--github-oidc-provider-arn <ARN>`。
+2. 把 [docs/github-actions/publish-ecr.yml](docs/github-actions/publish-ecr.yml) 复制到 AIClient2API 仓库的 `.github/workflows/publish-ecr.yml`。
+3. 在该仓库的 Settings → Secrets and variables → Actions → Variables 里添加三个变量：
+
+   | 变量 | 值 |
+   | --- | --- |
+   | `AWS_ROLE_ARN` | 第 1 步输出的角色 ARN |
+   | `AWS_REGION` | 部署区域，例如 `us-east-1` |
+   | `ECR_REPOSITORY` | ECR 仓库名，即输出 `EcrRepositoryUri` 中 `/` 之后的部分 |
+
+4. 修改 `VERSION` 并推送到 `main`，或在 Actions 页面手动运行 “Publish image to ECR”。
+
+标签规则与脚本相同（`<VERSION>-<提交短哈希>` 加 `latest`）。
+
+### 方式三：手动打包
+
+不想用脚本时，下面几条命令与它等效（在 AIClient2API 源码目录里执行）：
+
+```bash
+export AWS_REGION=us-east-1   # 栈所在的区域
+ECR_URI=$(aws cloudformation describe-stacks --stack-name KiroNodeMgmt \
+  --query "Stacks[0].Outputs[?OutputKey=='EcrRepositoryUri'].OutputValue" --output text)
+TAG="$(tr -d '\n\r ' < VERSION)-$(git rev-parse --short=7 HEAD)"
+
+aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR_URI%%/*}"
+docker buildx create --name kiro-mgmt-builder --driver docker-container   # 只需一次
+docker buildx build --builder kiro-mgmt-builder \
+  --platform linux/amd64,linux/arm64 --provenance=false \
+  -t "$ECR_URI:$TAG" -t "$ECR_URI:latest" --push .
+```
+
+`--provenance=false` 让推送结果只包含各平台的镜像，不附带构建证明清单。
+
+### 打包之后
+
+1. 打开管理台“镜像版本”，刷新后能看到新镜像的标签、摘要、包含的架构和大小。
+2. 点“设为默认”，之后新建的节点使用它。
+3. 点“滚动升级”，选择要升级的节点。系统逐个节点执行：预拉取 → 摘流 → 换容器 → 通过健康检查后重新接入，再进行下一个；失败时回退到原镜像并暂停。
+
+节点记录的是镜像摘要而不是标签，所以重新推送同名标签或更新 `latest` 不会影响已有节点，只有在管理台发起升级才会更换。节点用实例角色从 ECR 拉取，不需要另外配置凭据。
+
+用命令行确认推送结果：
+
+```bash
+aws ecr describe-images --repository-name "${ECR_URI#*/}" \
+  --query 'imageDetails[?imageTags].[imageTags[0],imagePushedAt,imageDigest]' --output table
+docker buildx imagetools inspect "$ECR_URI:$TAG"   # 查看包含哪些平台
+```
+
+### 清理旧镜像
+
+仓库没有设置自动清理规则，旧镜像会一直保留并按存储量计费。先在“镜像版本”里确认“使用节点数”为 0、且不是默认镜像，再删除。
+
+多架构镜像在 ECR 里是一个索引加上每个平台各一个不带标签的镜像，存储主要在后者，所以要一起删：先记下各平台镜像的摘要，再删索引，最后删各平台镜像（顺序不能反，被索引引用的镜像删不掉）。
+
+```bash
+REPO="${ECR_URI#*/}"
+DIGEST=sha256:...   # “镜像版本”页里复制的摘要
+
+CHILDREN=$(aws ecr batch-get-image --repository-name "$REPO" --image-ids imageDigest=$DIGEST \
+  --accepted-media-types application/vnd.oci.image.index.v1+json \
+                         application/vnd.docker.distribution.manifest.list.v2+json \
+  --query 'images[0].imageManifest' --output text | jq -r '.manifests[].digest | "imageDigest=" + .')
+aws ecr batch-delete-image --repository-name "$REPO" --image-ids imageDigest=$DIGEST
+aws ecr batch-delete-image --repository-name "$REPO" --image-ids $CHILDREN
+```
+
+仍被节点使用的镜像不要删：节点本地的镜像一旦丢失（例如更换磁盘）就无法重新拉取。
 
 ## 使用
 
