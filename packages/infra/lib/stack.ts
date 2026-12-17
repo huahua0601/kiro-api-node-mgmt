@@ -145,26 +145,21 @@ export class KiroNodeMgmtStack extends cdk.Stack {
     // 边缘侧的路径检查：只接受推理路径，拒绝任何可能被规整到其他路径的写法（与 ALB 规则互为备份）
     const entryGuard = new cloudfront.Function(this, 'EntryGuardFunction', {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
-      comment: 'Allow only inference paths on the unified entry',
-      code: cloudfront.FunctionCode.fromInline(
-        [
-          'function handler(event) {',
-          '  var uri = event.request.uri;',
-          '  var lower = uri.toLowerCase();',
-          "  var allowed = uri.indexOf('/v1/') === 0 || uri.indexOf('/v1beta/') === 0 || uri.indexOf('/claude-kiro-oauth/') === 0;",
-          "  var tricky = lower.indexOf('..') !== -1 || lower.indexOf('%2e') !== -1 || lower.indexOf('\\\\') !== -1 || lower.indexOf('%5c') !== -1;",
-          '  if (!allowed || tricky) {',
-          '    return {',
-          '      statusCode: 404,',
-          "      statusDescription: 'Not Found',",
-          "      headers: { 'content-type': { value: 'application/json' }, 'cache-control': { value: 'no-store' } },",
-          '      body: { encoding: \'text\', data: \'{"error":{"message":"Not found","type":"not_found"}}\' },',
-          '    };',
-          '  }',
-          '  return event.request;',
-          '}',
-        ].join('\n'),
-      ),
+      comment: 'Allow only inference paths on the unified entry; answer CORS preflights',
+      code: cloudfront.FunctionCode.fromFile({ filePath: join(here, 'entry-guard.js') }),
+    });
+
+    // 节点（AIClient2API）自己会返回跨域响应头；这里补上没有到达节点的响应（ALB 的 502/503、
+    // CloudFront 的 504），否则浏览器里的调用方（如管理台的 Playground）看不到真实的状态码
+    const entryCorsPolicy = new cloudfront.ResponseHeadersPolicy(this, 'EntryCorsPolicy', {
+      comment: `${id}: CORS headers for responses that never reached a node`,
+      corsBehavior: {
+        accessControlAllowOrigins: ['*'],
+        accessControlAllowHeaders: ['*'],
+        accessControlAllowMethods: ['ALL'],
+        accessControlAllowCredentials: false,
+        originOverride: false,
+      },
     });
 
     const entryDistribution = new cloudfront.Distribution(this, 'EntryDistribution', {
@@ -182,6 +177,7 @@ export class KiroNodeMgmtStack extends cdk.Stack {
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
         // 转发全部请求头（含 Authorization / x-api-key）、查询串
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
+        responseHeadersPolicy: entryCorsPolicy,
         compress: false,
         functionAssociations: [{ function: entryGuard, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
       },
@@ -238,6 +234,8 @@ export class KiroNodeMgmtStack extends cdk.Stack {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
+      // 镜像构建的日志与状态文件
+      lifecycleRules: [{ id: 'ExpireBuildLogs', prefix: 'builds/', expiration: cdk.Duration.days(30) }],
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
     });
@@ -264,6 +262,25 @@ export class KiroNodeMgmtStack extends cdk.Stack {
       }),
     );
     const nodeInstanceProfile = new iam.InstanceProfile(this, 'NodeInstanceProfile', { role: nodeRole });
+
+    // ───────────────────────────── 镜像构建机 ─────────────────────────────
+    // 在管理台发起构建时临时启动、构建完自行终止的 EC2。它只能推送镜像、写自己的日志，
+    // 不能调用控制面接口，也没有入站访问。
+    const builderSecurityGroup = new ec2.SecurityGroup(this, 'BuilderSecurityGroup', {
+      vpc,
+      description: 'Temporary image build instances (no inbound access)',
+      allowAllOutbound: true,
+    });
+    const builderRole = new iam.Role(this, 'BuilderRole', {
+      assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
+      description: 'Instance role of temporary AIClient2API image build instances',
+    });
+    repository.grantPullPush(builderRole);
+    builderRole.addToPolicy(
+      new iam.PolicyStatement({ actions: ['ecr:DescribeImages'], resources: [repository.repositoryArn] }),
+    );
+    artifactsBucket.grantPut(builderRole, 'builds/*');
+    const builderInstanceProfile = new iam.InstanceProfile(this, 'BuilderInstanceProfile', { role: builderRole });
 
     // ───────────────────────────── 登录 ─────────────────────────────
     const userPool = new cognito.UserPool(this, 'UserPool', {
@@ -349,6 +366,8 @@ export class KiroNodeMgmtStack extends cdk.Stack {
       NODE_SECURITY_GROUP_ID: nodeSecurityGroup.securityGroupId,
       NODE_INSTANCE_PROFILE_ARN: nodeInstanceProfile.instanceProfileArn,
       NODE_ROLE_NAME: nodeRole.roleName,
+      BUILDER_SECURITY_GROUP_ID: builderSecurityGroup.securityGroupId,
+      BUILDER_INSTANCE_PROFILE_ARN: builderInstanceProfile.instanceProfileArn,
       TARGET_GROUP_ARN: targetGroup.targetGroupArn,
       ECR_REPOSITORY_NAME: repository.repositoryName,
       ECR_REPOSITORY_URI: repository.repositoryUri,
@@ -420,7 +439,11 @@ export class KiroNodeMgmtStack extends cdk.Stack {
           resources: [`arn:${this.partition}:ec2:${this.region}:${this.account}:instance/*`],
           conditions: { StringEquals: { 'ec2:ResourceTag/kiro-mgmt:stack': this.stackName } },
         }),
-        new iam.PolicyStatement({ sid: 'PassNodeRole', actions: ['iam:PassRole'], resources: [nodeRole.roleArn] }),
+        new iam.PolicyStatement({
+          sid: 'PassInstanceRoles',
+          actions: ['iam:PassRole'],
+          resources: [nodeRole.roleArn, builderRole.roleArn],
+        }),
         new iam.PolicyStatement({
           sid: 'ResolveAmi',
           actions: ['ssm:GetParameters'],
@@ -442,7 +465,14 @@ export class KiroNodeMgmtStack extends cdk.Stack {
         }),
         new iam.PolicyStatement({
           sid: 'Images',
-          actions: ['ecr:DescribeImages', 'ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer'],
+          // PutImage：把各架构单独构建的镜像合并成多架构镜像并打标签；BatchDeleteImage：清理构建失败留下的单架构镜像
+          actions: [
+            'ecr:DescribeImages',
+            'ecr:BatchGetImage',
+            'ecr:GetDownloadUrlForLayer',
+            'ecr:PutImage',
+            'ecr:BatchDeleteImage',
+          ],
           resources: [repository.repositoryArn],
         }),
         new iam.PolicyStatement({
@@ -459,6 +489,11 @@ export class KiroNodeMgmtStack extends cdk.Stack {
           sid: 'AgentBundle',
           actions: ['s3:GetObject'],
           resources: [artifactsBucket.arnForObjects('agent/*')],
+        }),
+        new iam.PolicyStatement({
+          sid: 'BuildReports',
+          actions: ['s3:GetObject'],
+          resources: [artifactsBucket.arnForObjects('builds/*')],
         }),
       ],
     });

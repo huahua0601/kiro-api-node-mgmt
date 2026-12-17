@@ -1,11 +1,17 @@
 import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from 'aws-lambda';
 import {
   accountHealthOf,
+  checkNodeTags,
   isHeartbeatFresh,
+  isLogLevel,
+  LOG_LEVELS,
   nodeStatusOf,
   randomId,
   type AccountRecord,
   type CreateNodeRequest,
+  DEFAULT_SOURCE_REPO,
+  type ImageBuildDetail,
+  type ImageBuildsResponse,
   type ImageRef,
   type ImagesResponse,
   type NodeActionRequest,
@@ -16,20 +22,24 @@ import {
   type RotateApiKeyRequest,
   type Settings,
   type SettingsView,
+  type StartImageBuildRequest,
   type StartRolloutRequest,
   type UpdateNodeRequest,
   type UpdateSettingsRequest,
 } from '@kiro-mgmt/shared';
 import { toAccountView } from './lib/accounts';
 import { syncAlertEmail } from './lib/alerts';
+import { assertBuildId, cancelBuild, readBuildLogs, refreshActiveBuilds, startBuild } from './lib/builds';
 import {
   addEvent,
   createNode,
   generateApiKey,
+  getBuild,
   getNode,
   getRollout,
   getSettings,
   listAccounts,
+  listBuilds,
   listEvents,
   listNodes,
   putRollout,
@@ -42,7 +52,7 @@ import { badRequest, conflict, notFound, parseBody, Router } from './lib/http';
 import { assertArchSupported, listImages, resolveImage } from './lib/images';
 import { setDeregistrationDelay } from './lib/lb';
 import { readContainerLogs } from './lib/logs';
-import { BASE_APP_CONFIG, PROTECTED_CONFIG_KEYS } from './lib/nodeConfig';
+import { BASE_APP_CONFIG, buildAppConfig, effectiveLogLevel, PROTECTED_CONFIG_KEYS } from './lib/nodeConfig';
 import { advanceNode, advanceRollout, beginOp, cancelOp, countHealthy, decideService, OP_LABELS } from './lib/ops';
 import { registerAccountRoutes } from './lib/routesAccounts';
 
@@ -61,7 +71,14 @@ function toNodeView(node: NodeRecord, accounts: AccountRecord[], settings: Setti
     accountCount: accounts.filter((account) => account.nodeId === node.nodeId).length,
     healthyAccountCount: healthy,
     outOfServiceReason: reason,
+    effectiveLogLevel: effectiveLogLevel(settings, node),
+    configSynced: node.container?.configHash === buildAppConfig(settings, node).configHash,
   };
+}
+
+function parseLogLevel(value: unknown) {
+  if (!isLogLevel(value)) throw badRequest(`日志等级只能是 ${LOG_LEVELS.join('、')}`);
+  return value;
 }
 
 async function requireNode(nodeId: string): Promise<NodeRecord> {
@@ -184,10 +201,13 @@ router.add('POST', '/nodes', async ({ event, actor }) => {
   if (!Number.isInteger(diskGb) || diskGb < 10 || diskGb > 500) throw badRequest('磁盘大小需为 10–500 之间的整数（GB）');
   const count = Number(body.count ?? 1);
   if (!Number.isInteger(count) || count < 1 || count > 10) throw badRequest('一次可创建 1–10 个节点');
+  const { tags, problem: tagProblem } = checkNodeTags(body.tags);
+  if (tagProblem) throw badRequest(tagProblem);
+  const hasTags = Object.keys(tags).length > 0;
 
   const requested = body.image ?? (await ensureDefaultImage(settings));
   if (!requested) {
-    throw badRequest(`镜像仓库里还没有镜像，请先发布镜像：${PUBLISH_COMMAND}`);
+    throw badRequest(`镜像仓库里还没有镜像，请先在“镜像版本”页构建一个（或在命令行执行 ${PUBLISH_COMMAND}）`);
   }
   const { image, archs } = await resolveImage(requested);
   assertArchSupported(archs, type.arch, image.label);
@@ -207,7 +227,7 @@ router.add('POST', '/nodes', async ({ event, actor }) => {
     const subnet = [...subnets].sort((a, b) => load.get(a.subnetId)! - load.get(b.subnetId)!)[0]!;
     let result;
     try {
-      result = await runNode({ name, instanceType: type, diskGb, subnetId: subnet.subnetId });
+      result = await runNode({ name, instanceType: type, diskGb, subnetId: subnet.subnetId, tags });
     } catch (error) {
       if (created.length === 0) throw error;
       throw badRequest(`已创建 ${created.length} 个节点，第 ${index + 1} 个失败：${(error as Error).message}`);
@@ -223,6 +243,7 @@ router.add('POST', '/nodes', async ({ event, actor }) => {
       diskGb,
       createdAt: new Date().toISOString(),
       createdBy: actor,
+      ...(hasTags ? { tags } : {}),
       ec2State: 'pending',
       privateIp: result.privateIp,
       image,
@@ -232,7 +253,7 @@ router.add('POST', '/nodes', async ({ event, actor }) => {
     await createNode(node);
     await addEvent({
       type: 'node.created',
-      message: `创建节点 ${name}（${result.instanceId}，${type.type}，${image.label}）`,
+      message: `创建节点 ${name}（${result.instanceId}，${type.type}，${image.label}${hasTags ? `，${Object.keys(tags).length} 个标签` : ''}）`,
       nodeId: node.nodeId,
       actor,
     });
@@ -266,9 +287,24 @@ router.add('PATCH', '/nodes/{nodeId}', async ({ params, event, actor }) => {
   const node = await requireNode(params.nodeId!);
   const body = parseBody<UpdateNodeRequest>(event);
   const patch: Partial<NodeRecord> = {};
+  const remove: (keyof NodeRecord)[] = [];
   if (body.name !== undefined) patch.name = cleanName(body.name, node.name);
   if (body.drained !== undefined) patch.drained = Boolean(body.drained);
-  await updateNode(node.nodeId, patch);
+  if (body.logLevel === null) remove.push('logLevel');
+  else if (body.logLevel !== undefined) patch.logLevel = parseLogLevel(body.logLevel);
+  await updateNode(node.nodeId, patch, remove);
+  if (body.logLevel !== undefined && (body.logLevel ?? undefined) !== node.logLevel) {
+    const settings = await getSettings();
+    await addEvent({
+      type: 'node.log-level',
+      message:
+        body.logLevel === null
+          ? `节点 ${node.name} 的日志等级恢复为跟随默认（${effectiveLogLevel(settings)}）`
+          : `节点 ${node.name} 的日志等级设为 ${body.logLevel}`,
+      nodeId: node.nodeId,
+      actor,
+    });
+  }
   if (patch.drained !== undefined && patch.drained !== node.drained) {
     await addEvent({
       type: patch.drained ? 'node.drained' : 'node.undrained',
@@ -405,6 +441,31 @@ router.add('POST', '/images/default', async ({ event, actor }) => {
   return { defaultImage: image };
 });
 
+// ───────────────────────────── 镜像构建 ─────────────────────────────
+
+router.add('GET', '/image-builds', async (): Promise<ImageBuildsResponse> => {
+  // 有构建在进行时顺便推进一次，界面不必等巡检的下一分钟
+  await refreshActiveBuilds();
+  return { builds: await listBuilds(), defaultRepoUrl: DEFAULT_SOURCE_REPO };
+});
+
+router.add('POST', '/image-builds', async ({ event, actor }) => {
+  const build = await startBuild(parseBody<StartImageBuildRequest>(event), actor);
+  return { build };
+});
+
+router.add('GET', '/image-builds/{buildId}', async ({ params }): Promise<ImageBuildDetail> => {
+  const id = assertBuildId(params.buildId!);
+  await refreshActiveBuilds();
+  const build = await getBuild(id);
+  if (!build) throw notFound('构建记录不存在');
+  return { build, logs: await readBuildLogs(build) };
+});
+
+router.add('POST', '/image-builds/{buildId}/cancel', async ({ params, actor }) => ({
+  build: await cancelBuild(params.buildId!, actor),
+}));
+
 router.add('GET', '/rollout', async () => ({ rollout: (await getRollout()) ?? null }));
 
 router.add('POST', '/rollout', async ({ event, actor }) => {
@@ -507,11 +568,15 @@ router.add('PUT', '/settings', async ({ event, actor }) => {
   }
   if (body.requireHealthyAccount !== undefined) patch.requireHealthyAccount = Boolean(body.requireHealthyAccount);
   if (body.autoAssign !== undefined) patch.autoAssign = Boolean(body.autoAssign);
+  if (body.logLevel !== undefined) patch.logLevel = parseLogLevel(body.logLevel);
   if (body.appConfig !== undefined) {
     const config = body.appConfig;
     if (config === null || typeof config !== 'object' || Array.isArray(config)) throw badRequest('配置覆盖必须是 JSON 对象');
     const blocked = Object.keys(config).filter((key) => PROTECTED_CONFIG_KEYS.includes(key));
-    if (blocked.length > 0) throw badRequest(`这些配置项由系统管理，不能覆盖：${blocked.join('、')}`);
+    if (blocked.length > 0) {
+      const hint = blocked.includes('LOG_LEVEL') ? '（日志等级请用专门的“日志等级”设置）' : '';
+      throw badRequest(`这些配置项由系统管理，不能覆盖：${blocked.join('、')}${hint}`);
+    }
     if (JSON.stringify(config).length > 50_000) throw badRequest('配置覆盖内容过大');
     patch.appConfig = config;
   }

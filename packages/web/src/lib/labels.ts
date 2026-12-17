@@ -4,7 +4,10 @@ import type {
   ContainerState,
   Ec2State,
   EventLevel,
+  ImageBuildPhase,
+  ImageBuildStatus,
   LbState,
+  LogLevel,
   NodeOpType,
   NodeStatus,
   RolloutStatus,
@@ -131,3 +134,26 @@ export function authMethodText(method: string | undefined): string {
       return method;
   }
 }
+
+/** 容器日志等级的说明，按从详细到精简排列 */
+export const LOG_LEVEL_TEXT: Record<LogLevel, string> = {
+  debug: 'debug · 调试信息及以上（最详细）',
+  info: 'info · 常规信息及以上',
+  warn: 'warn · 只记录警告和错误',
+  error: 'error · 只记录错误',
+};
+
+export const BUILD_STATUS: Record<ImageBuildStatus, TagStyle> = {
+  running: { text: '构建中', color: 'processing' },
+  succeeded: { text: '成功', color: 'success' },
+  failed: { text: '失败', color: 'error' },
+  cancelled: { text: '已取消', color: 'default' },
+};
+
+export const BUILD_PHASE: Record<ImageBuildPhase, string> = {
+  launching: '启动构建机',
+  preparing: '安装构建工具',
+  cloning: '获取源码',
+  building: '构建并推送镜像',
+  done: '完成',
+};

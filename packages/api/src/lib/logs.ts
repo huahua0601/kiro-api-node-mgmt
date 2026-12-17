@@ -5,9 +5,12 @@ import {
 } from '@aws-sdk/client-cloudwatch-logs';
 import type { LogLine } from '@kiro-mgmt/shared';
 import { env } from './env';
+import { badRequest } from './http';
 
 const logs = new CloudWatchLogsClient({});
 const HEALTH_CHECK_LINE = /Received request: GET \S+\/health$/;
+/** 搜索的时间上限：要给接口的 29 秒超时留出余量 */
+const FILTER_BUDGET_MS = 20_000;
 
 /**
  * 读取节点容器日志（Docker awslogs 驱动写入，日志流名即实例 ID）。
@@ -37,8 +40,11 @@ export async function readContainerLogs(
     // 过滤模式：按词组匹配，取窗口内最后的若干条
     const pattern = `"${options.filter.replace(/["\\]/g, ' ')}"`;
     const lines: LogLine[] = [];
+    const deadline = Date.now() + FILTER_BUDGET_MS;
     let nextToken: string | undefined;
     for (let pageCount = 0; pageCount < 10; pageCount++) {
+      // 时间范围大、日志多时 CloudWatch 的搜索很慢：与其让整个请求超时，不如明确告知
+      if (Date.now() > deadline) throw badRequest('这个时间范围内的日志太多，搜索超时了，请缩短时间范围后重试');
       const page = await logs.send(
         new FilterLogEventsCommand({
           logGroupName: env.containerLogGroup,

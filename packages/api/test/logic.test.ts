@@ -13,6 +13,7 @@ const settings: Settings = {
   drainSeconds: 300,
   requireHealthyAccount: true,
   autoAssign: true,
+  logLevel: 'info',
   appConfig: {},
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
@@ -87,6 +88,40 @@ describe('buildAppConfig', () => {
     const b = buildAppConfig({ ...settings, apiKey: 'sk-other' });
     expect(a.configHash).toBe(buildAppConfig({ ...settings }).configHash);
     expect(a.configHash).not.toBe(b.configHash);
+  });
+
+  it('keeps the exact content that nodes received before log levels became configurable', () => {
+    // 内容不变则哈希不变，升级控制面不会让已有节点重新加载配置
+    expect(buildAppConfig(settings).config).toEqual({
+      SERVER_PORT: 3000,
+      HOST: '0.0.0.0',
+      MODEL_PROVIDER: 'claude-kiro-oauth',
+      PROVIDER_POOLS_FILE_PATH: 'configs/provider_pools.json',
+      CRON_REFRESH_TOKEN: true,
+      CRON_NEAR_MINUTES: 15,
+      REQUEST_MAX_RETRIES: 3,
+      MAX_ERROR_COUNT: 10,
+      PROMPT_LOG_MODE: 'none',
+      LOG_LEVEL: 'info',
+      LOGIN_MIN_INTERVAL: 1000,
+      UI_ENABLED: true,
+      REQUIRED_API_KEY: 'sk-test',
+    });
+  });
+
+  it('uses the default log level unless the node has its own', () => {
+    const quiet = { ...settings, logLevel: 'warn' as const };
+    expect(buildAppConfig(quiet).config.LOG_LEVEL).toBe('warn');
+    expect(buildAppConfig(quiet, {}).config.LOG_LEVEL).toBe('warn');
+    expect(buildAppConfig(quiet, { logLevel: 'debug' }).config.LOG_LEVEL).toBe('debug');
+    expect(buildAppConfig(quiet, { logLevel: 'debug' }).configHash).not.toBe(buildAppConfig(quiet).configHash);
+  });
+
+  it('falls back to info for settings saved before the log level existed, and ignores LOG_LEVEL in overrides', () => {
+    const legacy = { ...settings, logLevel: undefined } as unknown as Settings;
+    expect(buildAppConfig(legacy).config.LOG_LEVEL).toBe('info');
+    expect(buildAppConfig({ ...settings, appConfig: { LOG_LEVEL: 'debug' } }).config.LOG_LEVEL).toBe('info');
+    expect(buildAppConfig(settings, { logLevel: 'verbose' as never }).config.LOG_LEVEL).toBe('info');
   });
 });
 

@@ -99,6 +99,20 @@ function NodeInfo({ node }: { node: NodeView }) {
           item('内网 IP', <CopyableText text={node.privateIp} />),
           item('创建时间', time(node.createdAt)),
           item('创建人', node.createdBy),
+          item(
+            '标签（创建时设置）',
+            node.tags && Object.keys(node.tags).length > 0 ? (
+              <Space size={[4, 4]} wrap>
+                {Object.entries(node.tags).map(([key, value]) => (
+                  <Tag key={key} style={{ marginInlineEnd: 0 }}>
+                    <span className="mono">{value ? `${key} = ${value}` : key}</span>
+                  </Tag>
+                ))}
+              </Space>
+            ) : (
+              '无'
+            ),
+          ),
           item('代理版本', node.agentVersion),
           item('最近心跳', time(node.lastSeenAt)),
         ]}
@@ -135,7 +149,24 @@ function NodeInfo({ node }: { node: NodeView }) {
           item('容器镜像', <CopyableText text={container?.image} />),
           item('容器启动时间', time(container?.startedAt)),
           item('应用版本', container?.appVersion),
-          item('配置哈希', <CopyableText text={container?.configHash} display={container?.configHash?.slice(0, 16)} />),
+          item(
+            '日志等级',
+            <Space size={4} wrap>
+              <span className="mono">{node.effectiveLogLevel}</span>
+              <Typography.Text type="secondary">{node.logLevel ? '本节点单独指定' : '跟随默认'}</Typography.Text>
+            </Space>,
+          ),
+          item(
+            '配置哈希',
+            <Space size={4} wrap>
+              <CopyableText text={container?.configHash} display={container?.configHash?.slice(0, 16)} />
+              {node.status === 'online' && container?.configHash && !node.configSynced ? (
+                <Tooltip title="控制面的配置已变更（例如日志等级、API Key 或配置覆盖），节点会在下次同步时应用">
+                  <Tag color="processing">新配置待应用</Tag>
+                </Tooltip>
+              ) : null}
+            </Space>,
+          ),
         ]}
       />
       <Section

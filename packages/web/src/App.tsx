@@ -9,6 +9,7 @@ import { LoginPage } from './pages/LoginPage';
 import { NodeDetailPage } from './pages/NodeDetailPage';
 import { NodesPage } from './pages/NodesPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { PlaygroundPage } from './pages/PlaygroundPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 /** 未登录时跳转到登录页，并记住原本要访问的地址 */
@@ -74,6 +75,7 @@ export function App() {
           <Route path="nodes/:nodeId" element={<NodeDetailPage />} />
           <Route path="accounts" element={<AccountsPage />} />
           <Route path="images" element={<ImagesPage />} />
+          <Route path="playground" element={<PlaygroundPage />} />
           <Route path="events" element={<EventsPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<NotFoundPage />} />

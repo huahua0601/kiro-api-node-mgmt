@@ -1,4 +1,5 @@
 import {
+  ApiOutlined,
   CloudServerOutlined,
   ContainerOutlined,
   DashboardOutlined,
@@ -23,6 +24,7 @@ const MENU_ITEMS = [
   { key: '/nodes', label: '节点', icon: <CloudServerOutlined /> },
   { key: '/accounts', label: '账号', icon: <TeamOutlined /> },
   { key: '/images', label: '镜像版本', icon: <ContainerOutlined /> },
+  { key: '/playground', label: 'Playground', icon: <ApiOutlined /> },
   { key: '/events', label: '事件', icon: <HistoryOutlined /> },
   { key: '/settings', label: '设置', icon: <SettingOutlined /> },
 ];

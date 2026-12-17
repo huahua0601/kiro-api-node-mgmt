@@ -11,6 +11,7 @@ import type {
   Overview,
   RotateApiKeyRequest,
   SettingsView,
+  StartImageBuildRequest,
   StartRolloutRequest,
   UpdateAccountRequest,
   UpdateNodeRequest,
@@ -32,6 +33,8 @@ export const queryKeys = {
   instanceTypes: ['instance-types'] as const,
   accounts: ['accounts'] as const,
   images: ['images'] as const,
+  imageBuilds: ['image-builds'] as const,
+  imageBuild: (buildId: string) => ['image-build', buildId] as const,
   rollout: ['rollout'] as const,
   settings: ['settings'] as const,
   events: (query: EventQuery) => ['events', query] as const,
@@ -122,6 +125,25 @@ export function useImages() {
     queryFn: ({ signal }) => api.listImages(signal),
     // 镜像列表来自 ECR，变化很少
     refetchInterval: 30_000,
+  });
+}
+
+export function useImageBuilds() {
+  return useQuery({
+    queryKey: queryKeys.imageBuilds,
+    queryFn: ({ signal }) => api.listImageBuilds(signal),
+    // 有构建在进行时勤查，平时偶尔查一次
+    refetchInterval: (query) =>
+      query.state.data?.builds.some((build) => build.status === 'running') ? POLL_INTERVAL_MS : 60_000,
+  });
+}
+
+/** 单次构建及其日志；构建进行期间持续刷新 */
+export function useImageBuild(buildId: string) {
+  return useQuery({
+    queryKey: queryKeys.imageBuild(buildId),
+    queryFn: ({ signal }) => api.getImageBuild(buildId, signal),
+    refetchInterval: (query) => (query.state.data?.build.status === 'running' ? POLL_INTERVAL_MS : false),
   });
 }
 
@@ -225,6 +247,7 @@ export function useUpdateNode() {
     success: (_data, { body }) => {
       if (body.drained === true) return '已从统一出口摘除';
       if (body.drained === false) return '已恢复接入统一出口';
+      if (body.logLevel !== undefined) return '日志等级已保存，节点下次同步时生效';
       return '已保存';
     },
   });
@@ -308,6 +331,20 @@ export function useSetDefaultImage() {
   return useApiMutation({
     fn: (image: ImageRef) => api.setDefaultImage(image),
     success: '已设为默认镜像',
+  });
+}
+
+export function useStartImageBuild() {
+  return useApiMutation({
+    fn: (body: StartImageBuildRequest) => api.startImageBuild(body),
+    success: '已开始构建，构建机正在启动',
+  });
+}
+
+export function useCancelImageBuild() {
+  return useApiMutation({
+    fn: (buildId: string) => api.cancelImageBuild(buildId),
+    success: '已取消构建',
   });
 }
 

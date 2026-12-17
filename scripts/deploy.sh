@@ -127,4 +127,4 @@ echo "管理台：    $(output AdminUrl)"
 echo "统一出口：  $(output EntryUrl)"
 echo "镜像仓库：  $(output EcrRepositoryUri)"
 echo
-echo "下一步：scripts/publish-image.sh --ref main   # 构建并推送 AIClient2API 镜像"
+echo "下一步：在管理台“镜像版本”页构建 AIClient2API 镜像（或在本机执行 scripts/publish-image.sh --ref main）"

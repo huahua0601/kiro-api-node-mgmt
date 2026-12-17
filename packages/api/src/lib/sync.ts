@@ -252,7 +252,7 @@ export async function handleSync(nodeId: string, request: SyncRequest): Promise<
   const desiredIds = new Set(desired.map((account) => account.accountId));
   const release = reports.map((report) => report.accountId).filter((accountId) => !desiredIds.has(accountId));
 
-  const { config, configHash } = buildAppConfig(settings);
+  const { config, configHash } = buildAppConfig(settings, node);
   const prepullImages = node.op?.type === 'upgrade' && node.op.step === 'prepull' && node.op.image ? [node.op.image.ref] : [];
 
   let interval = DEFAULT_SYNC_INTERVAL_SECONDS;

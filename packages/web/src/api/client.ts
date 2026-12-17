@@ -6,6 +6,9 @@ import type {
   DeviceLoginPollResponse,
   DeviceLoginSession,
   EventRecord,
+  ImageBuild,
+  ImageBuildDetail,
+  ImageBuildsResponse,
   ImageRef,
   ImagesResponse,
   ImportAccountResult,
@@ -21,6 +24,7 @@ import type {
   RotateApiKeyRequest,
   SettingsView,
   StartDeviceLoginRequest,
+  StartImageBuildRequest,
   StartRolloutRequest,
   UpdateAccountRequest,
   UpdateNodeRequest,
@@ -232,6 +236,12 @@ export const api = {
   listImages: (signal?: AbortSignal) => request<ImagesResponse>('GET', '/images', { signal }),
   setDefaultImage: (image: ImageRef) =>
     request<{ defaultImage: ImageRef }>('POST', '/images/default', { body: { image } }),
+
+  listImageBuilds: (signal?: AbortSignal) => request<ImageBuildsResponse>('GET', '/image-builds', { signal }),
+  startImageBuild: (body: StartImageBuildRequest) => request<{ build: ImageBuild }>('POST', '/image-builds', { body }),
+  getImageBuild: (buildId: string, signal?: AbortSignal) =>
+    request<ImageBuildDetail>('GET', `/image-builds/${id(buildId)}`, { signal }),
+  cancelImageBuild: (buildId: string) => request<{ build: ImageBuild }>('POST', `/image-builds/${id(buildId)}/cancel`),
 
   getRollout: (signal?: AbortSignal) => request<{ rollout: Rollout | null }>('GET', '/rollout', { signal }),
   startRollout: (body: StartRolloutRequest) => request<{ rollout: Rollout }>('POST', '/rollout', { body }),

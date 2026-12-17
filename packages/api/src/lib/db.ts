@@ -9,14 +9,16 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import type {
-  AccountRecord,
-  EventLevel,
-  EventRecord,
-  KiroCredential,
-  NodeRecord,
-  Rollout,
-  Settings,
+import {
+  DEFAULT_LOG_LEVEL,
+  type AccountRecord,
+  type EventLevel,
+  type EventRecord,
+  type ImageBuild,
+  type KiroCredential,
+  type NodeRecord,
+  type Rollout,
+  type Settings,
 } from '@kiro-mgmt/shared';
 import { credentialHash } from '@kiro-mgmt/shared/node';
 import { env } from './env';
@@ -25,7 +27,7 @@ const client = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true, convertClassInstanceToMap: true },
 });
 
-const PK = { settings: 'SETTINGS', node: 'NODE', account: 'ACCOUNT', event: 'EVENT', cache: 'CACHE' } as const;
+const PK = { settings: 'SETTINGS', node: 'NODE', account: 'ACCOUNT', event: 'EVENT', cache: 'CACHE', build: 'BUILD' } as const;
 const GSI1 = 'gsi1';
 const EVENT_TTL_SECONDS = 30 * 24 * 3600;
 
@@ -123,6 +125,7 @@ function defaultSettings(): Settings {
     drainSeconds: 300,
     requireHealthyAccount: true,
     autoAssign: true,
+    logLevel: DEFAULT_LOG_LEVEL,
     appConfig: {},
     updatedAt: now,
   };
@@ -153,6 +156,8 @@ export async function getSettings(): Promise<Settings> {
       settings = stripKeys<Settings>(again.Item)!;
     }
   }
+  // 早期版本保存的设置里没有这一项
+  settings.logLevel ??= DEFAULT_LOG_LEVEL;
   if (settings.nextApiKey && settings.nextApiKeyAt && Date.parse(settings.nextApiKeyAt) <= Date.now()) {
     const promoted: Settings = {
       ...settings,
@@ -488,4 +493,54 @@ export async function putCache(key: string, value: unknown, ttlSeconds: number):
 
 export async function deleteCache(key: string): Promise<void> {
   await client.send(new DeleteCommand({ TableName: env.tableName, Key: { pk: PK.cache, sk: key } }));
+}
+
+// ───────────────────────────── 镜像构建 ─────────────────────────────
+
+const BUILD_TTL_SECONDS = 90 * 24 * 3600;
+const buildKey = (id: string) => ({ pk: PK.build, sk: id });
+
+function toBuild(item: Record<string, unknown> | undefined): ImageBuild | undefined {
+  const build = stripKeys<ImageBuild>(item);
+  if (build && !Array.isArray(build.parts)) build.parts = [];
+  return build;
+}
+
+/** 最近的构建记录，新的在前（构建 ID 以时间开头，按排序键倒序即可） */
+export async function listBuilds(limit = 20): Promise<ImageBuild[]> {
+  const page = await client.send(
+    new QueryCommand({
+      TableName: env.tableName,
+      KeyConditionExpression: 'pk = :pk',
+      ExpressionAttributeValues: { ':pk': PK.build },
+      ScanIndexForward: false,
+      Limit: limit,
+    }),
+  );
+  return (page.Items ?? []).map((item) => toBuild(item)!);
+}
+
+export async function getBuild(id: string): Promise<ImageBuild | undefined> {
+  const result = await client.send(new GetCommand({ TableName: env.tableName, Key: buildKey(id), ConsistentRead: true }));
+  return toBuild(result.Item);
+}
+
+export async function createBuild(build: ImageBuild): Promise<void> {
+  await client.send(
+    new PutCommand({
+      TableName: env.tableName,
+      Item: { ...buildKey(build.id), ...build, ttl: Math.floor(Date.now() / 1000) + BUILD_TTL_SECONDS },
+      ConditionExpression: 'attribute_not_exists(pk)',
+    }),
+  );
+}
+
+/** 更新构建记录；condition 不满足（例如已被另一方收尾）时返回 false */
+export async function updateBuild(id: string, set: Partial<ImageBuild>, condition?: Condition): Promise<boolean> {
+  const exists: Condition = {
+    expression: condition ? `attribute_exists(pk) AND (${condition.expression})` : 'attribute_exists(pk)',
+    names: condition?.names,
+    values: condition?.values,
+  };
+  return update(env.tableName, buildKey(id), set, [], exists);
 }

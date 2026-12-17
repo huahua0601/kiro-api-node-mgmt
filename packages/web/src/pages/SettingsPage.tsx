@@ -1,6 +1,20 @@
 import { KeyOutlined } from '@ant-design/icons';
-import { stableStringify, type SettingsView, type UpdateSettingsRequest } from '@kiro-mgmt/shared';
-import { Alert, Button, Card, Collapse, Descriptions, Flex, Form, Input, InputNumber, Skeleton, Switch, Typography } from 'antd';
+import { LOG_LEVELS, stableStringify, type LogLevel, type SettingsView, type UpdateSettingsRequest } from '@kiro-mgmt/shared';
+import {
+  Alert,
+  Button,
+  Card,
+  Collapse,
+  Descriptions,
+  Flex,
+  Form,
+  Input,
+  InputNumber,
+  Select,
+  Skeleton,
+  Switch,
+  Typography,
+} from 'antd';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -16,6 +30,7 @@ import { Dialog, DialogFooter } from '../components/Dialog';
 import { InstanceTypeSelect } from '../components/pickers';
 import { toast, useConfirm } from '../lib/feedback';
 import { errorMessage, formatTime, parseJsonObject } from '../lib/format';
+import { LOG_LEVEL_TEXT } from '../lib/labels';
 
 // ───────────────────────────── 统一出口与 API Key ─────────────────────────────
 
@@ -145,6 +160,7 @@ interface SettingsValues {
   drainSeconds: number;
   requireHealthyAccount: boolean;
   autoAssign: boolean;
+  logLevel: LogLevel;
   /** JSON 文本 */
   appConfig: string;
   alertEmail: string;
@@ -157,6 +173,7 @@ function toValues(settings: SettingsView): SettingsValues {
     drainSeconds: settings.drainSeconds,
     requireHealthyAccount: settings.requireHealthyAccount,
     autoAssign: settings.autoAssign,
+    logLevel: settings.logLevel,
     appConfig: Object.keys(settings.appConfig).length > 0 ? JSON.stringify(settings.appConfig, null, 2) : '',
     alertEmail: settings.alertEmail ?? '',
   };
@@ -176,6 +193,7 @@ function diffSettings(values: SettingsValues, settings: SettingsView): UpdateSet
     body.requireHealthyAccount = values.requireHealthyAccount;
   }
   if (values.autoAssign !== settings.autoAssign) body.autoAssign = values.autoAssign;
+  if (values.logLevel !== settings.logLevel) body.logLevel = values.logLevel;
   const appConfig = parseAppConfig(values.appConfig);
   if (stableStringify(appConfig) !== stableStringify(settings.appConfig)) body.appConfig = appConfig;
   const email = values.alertEmail.trim();
@@ -268,6 +286,18 @@ function SettingsForm({ settings }: { settings: SettingsView }) {
         </Form.Item>
       </Card>
 
+      <Card size="small" title="容器日志" style={{ marginBottom: 16 }}>
+        <Form.Item
+          name="logLevel"
+          label="默认日志等级"
+          extra="所有节点上的 AIClient2API 容器默认使用该等级；单个节点可以在节点的“操作 → 日志等级”里另行指定。保存后节点在下次同步时（约 30 秒内）热加载，不重启容器。"
+          rules={[{ required: true, message: '请选择日志等级' }]}
+          style={{ marginBottom: 0, maxWidth: 480 }}
+        >
+          <Select<LogLevel> options={LOG_LEVELS.map((level) => ({ value: level, label: LOG_LEVEL_TEXT[level] }))} />
+        </Form.Item>
+      </Card>
+
       <Card size="small" title="AIClient2API 配置覆盖" style={{ marginBottom: 16 }}>
         <Form.Item
           name="appConfig"
@@ -294,9 +324,9 @@ function SettingsForm({ settings }: { settings: SettingsView }) {
                   return Promise.reject(new Error(errorMessage(err)));
                 }
                 const blocked = Object.keys(parsed).filter((key) => settings.protectedConfigKeys.includes(key));
-                return blocked.length > 0
-                  ? Promise.reject(new Error(`以下键由系统管理，不能覆盖：${blocked.join('、')}`))
-                  : Promise.resolve();
+                if (blocked.length === 0) return Promise.resolve();
+                const hint = blocked.includes('LOG_LEVEL') ? '（日志等级请在上面的“容器日志”里设置）' : '';
+                return Promise.reject(new Error(`以下键由系统管理，不能覆盖：${blocked.join('、')}${hint}`));
               },
             },
           ]}

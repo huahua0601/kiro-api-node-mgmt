@@ -4,7 +4,8 @@ import { Alert, Button, Card, Checkbox, Descriptions, Flex, Form, Progress, Sele
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useImages, useNodes, useRollout, useRolloutAction, useSetDefaultImage, useStartRollout } from '../api/hooks';
-import { CodeBlock, CopyableText, CopyButton, PageHeader, QueryError } from '../components/common';
+import { CopyableText, CopyButton, PageHeader, QueryError } from '../components/common';
+import { ImageBuildsCard } from '../components/ImageBuilds';
 import { Dialog, DialogFooter, useDialog } from '../components/Dialog';
 import { imageRefOf } from '../components/pickers';
 import { RolloutStatusTag } from '../components/tags';
@@ -318,7 +319,7 @@ export function ImagesPage() {
 
   return (
     <>
-      <PageHeader title="镜像版本" description="AIClient2API 的容器镜像。发布新版本后，可设为新节点的默认镜像，或对现有节点滚动升级。" />
+      <PageHeader title="镜像版本" description="AIClient2API 的容器镜像。在这里构建新版本，设为新节点的默认镜像，或对现有节点滚动升级。" />
 
       {rollout.isError ? <QueryError error={rollout.error} onRetry={() => void rollout.refetch()} title="滚动升级状态加载失败" /> : null}
       {rollout.data ? <RolloutCard rollout={rollout.data.rollout} nodeNames={nodeNames} /> : null}
@@ -346,11 +347,11 @@ export function ImagesPage() {
                 },
               ]}
             />
-            <Typography.Paragraph style={{ margin: '8px 0' }}>发布新镜像：在项目目录执行以下命令，完成后刷新本页。</Typography.Paragraph>
-            <CodeBlock code={data.publishCommand} />
           </>
         ) : null}
       </Card>
+
+      <ImageBuildsCard publishCommand={data?.publishCommand} />
 
       <Table<ImageInfo>
         rowKey="digest"
@@ -360,7 +361,7 @@ export function ImagesPage() {
         loading={images.isPending}
         scroll={{ x: 'max-content' }}
         pagination={{ pageSize: 20, hideOnSinglePage: true, showSizeChanger: false }}
-        locale={{ emptyText: '仓库中还没有镜像，请先按上面的命令发布' }}
+        locale={{ emptyText: '仓库中还没有镜像，请先在上面构建一个' }}
       />
 
       <Dialog

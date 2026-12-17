@@ -178,6 +178,8 @@ export interface RunNodeParams {
   instanceType: InstanceTypeInfo;
   diskGb: number;
   subnetId: string;
+  /** 自定义标签（已校验），附加到实例和磁盘上 */
+  tags?: Record<string, string>;
 }
 
 export interface RunNodeResult {
@@ -188,6 +190,14 @@ export interface RunNodeResult {
 
 export async function runNode(params: RunNodeParams): Promise<RunNodeResult> {
   const arch = params.instanceType.arch;
+  // 系统标签写在后面：实例的管理权限依赖 kiro-mgmt:stack 标签，不能被自定义标签顶掉
+  const tags = [
+    ...Object.entries(params.tags ?? {})
+      .filter(([key]) => key !== 'Name' && key !== STACK_TAG)
+      .map(([Key, Value]) => ({ Key, Value })),
+    { Key: 'Name', Value: `kiro-node-${params.name}` },
+    { Key: STACK_TAG, Value: env.stackName },
+  ];
   try {
     const result = await ec2.send(
       new RunInstancesCommand({
@@ -207,20 +217,8 @@ export async function runNode(params: RunNodeParams): Promise<RunNodeResult> {
         ],
         UserData: Buffer.from(buildUserData(), 'utf8').toString('base64'),
         TagSpecifications: [
-          {
-            ResourceType: 'instance',
-            Tags: [
-              { Key: 'Name', Value: `kiro-node-${params.name}` },
-              { Key: STACK_TAG, Value: env.stackName },
-            ],
-          },
-          {
-            ResourceType: 'volume',
-            Tags: [
-              { Key: 'Name', Value: `kiro-node-${params.name}` },
-              { Key: STACK_TAG, Value: env.stackName },
-            ],
-          },
+          { ResourceType: 'instance', Tags: tags },
+          { ResourceType: 'volume', Tags: tags },
         ],
       }),
     );
@@ -233,6 +231,57 @@ export async function runNode(params: RunNodeParams): Promise<RunNodeResult> {
     };
   } catch (error) {
     throw translateEc2Error(error, '创建实例');
+  }
+}
+
+export const ROLE_TAG = 'kiro-mgmt:role';
+
+export interface RunBuilderParams {
+  buildId: string;
+  arch: Arch;
+  instanceType: InstanceTypeInfo;
+  subnetId: string;
+  /** 构建脚本（明文），作为实例的首次启动脚本运行 */
+  userData: string;
+}
+
+/**
+ * 启动一台临时的镜像构建机。脚本结束时关机，实例设置为“关机即终止”，不会留下资源。
+ * 元数据服务的跳数限制为 1：构建过程中的容器拿不到这台实例的角色凭证。
+ */
+export async function runBuilder(params: RunBuilderParams): Promise<string> {
+  const tags = [
+    { Key: 'Name', Value: `kiro-image-builder-${params.buildId}-${params.arch}` },
+    { Key: ROLE_TAG, Value: 'image-builder' },
+    { Key: STACK_TAG, Value: env.stackName },
+  ];
+  try {
+    const result = await ec2.send(
+      new RunInstancesCommand({
+        ImageId: `resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${params.instanceType.arch}`,
+        InstanceType: params.instanceType.type as never,
+        MinCount: 1,
+        MaxCount: 1,
+        SubnetId: params.subnetId,
+        SecurityGroupIds: [env.builderSecurityGroupId],
+        IamInstanceProfile: { Arn: env.builderInstanceProfileArn },
+        InstanceInitiatedShutdownBehavior: 'terminate',
+        MetadataOptions: { HttpTokens: 'required', HttpEndpoint: 'enabled', HttpPutResponseHopLimit: 1 },
+        BlockDeviceMappings: [
+          { DeviceName: '/dev/xvda', Ebs: { VolumeSize: 40, VolumeType: 'gp3', Encrypted: true, DeleteOnTermination: true } },
+        ],
+        UserData: Buffer.from(params.userData, 'utf8').toString('base64'),
+        TagSpecifications: [
+          { ResourceType: 'instance', Tags: tags },
+          { ResourceType: 'volume', Tags: tags },
+        ],
+      }),
+    );
+    const instanceId = result.Instances?.[0]?.InstanceId;
+    if (!instanceId) throw new Error('RunInstances returned no instance');
+    return instanceId;
+  } catch (error) {
+    throw translateEc2Error(error, '启动构建机');
   }
 }
 

@@ -7,6 +7,8 @@
 - **节点管理**：在管理台创建、启停、重启、变更规格、终止 EC2 节点，可选实例规格；升级镜像时自动摘流，支持逐个节点的滚动升级。
 - **账号管理**：导入 Kiro 账号（凭据 JSON、批量 refreshToken、Builder ID 设备码登录），在节点间分配和迁移，查看健康状态与用量。
 - **统一出口**：客户端只访问一个 HTTPS 地址和一个 API Key，请求由内部 ALB 分发到健康的节点。
+- **镜像构建**：在管理台里从 AIClient2API 源码构建镜像并推送到 ECR，不使用 CodeBuild。
+- **Playground**：在管理台里经统一出口发送测试请求，验证整条链路是否可用。
 
 ## 架构
 
@@ -30,6 +32,7 @@
 | 统一出口 | CloudFront → VPC origin → 内部 ALB。只放行 `/v1/*`、`/v1beta/*`、`/claude-kiro-oauth/*`（CloudFront 边缘函数和 ALB 规则各拦一层，含 `..` 等可被规整到其他路径的写法一律 404），管理接口和原生界面不对外 |
 | 节点 | Amazon Linux 2023，公有子网（各自的公网 IP 出站访问 Kiro），安全组只允许 ALB 访问 3000 端口 |
 | 节点代理 | 单文件 Node.js 程序，systemd 运行。只发起出站请求：上报状态、取回期望状态并执行（容器、配置、账号） |
+| 镜像构建机 | 在管理台发起构建时临时启动的 EC2（每种架构一台），构建并推送镜像后自行终止。没有入站访问，只能推送镜像和写自己的构建日志 |
 
 ### 几个关键设计
 
@@ -54,14 +57,15 @@ docs/             可选的 GitHub Actions 工作流
 
 ## 部署
 
-前置条件：Node.js 22+、AWS 命令行与足够的权限、目标区域已执行过 `cdk bootstrap`。发布镜像还需要 Docker（含 buildx）。
+前置条件：Node.js 22+、AWS 命令行与足够的权限、目标区域已执行过 `cdk bootstrap`。
 
 ```bash
 npm install
 scripts/deploy.sh                       # 构建并部署，约 20 分钟（CloudFront 较慢）
 scripts/create-admin.sh you@example.com # 创建管理员，临时密码发到邮箱
-scripts/publish-image.sh --ref main     # 构建 AIClient2API 镜像并推送到 ECR
 ```
+
+然后登录管理台，在“镜像版本”页点“构建新镜像”构建第一个 AIClient2API 镜像（也可以用 `scripts/publish-image.sh --ref main` 在本机构建，需要 Docker 和 buildx）。
 
 部署结束会输出管理台地址和统一出口地址，也可以在 `outputs.json` 里查看。区域取自 `AWS_REGION`，默认 `us-east-1`。
 镜像的构建与发布见下面的“AIClient2API 镜像打包”。
@@ -76,11 +80,11 @@ scripts/publish-image.sh --ref main     # 构建 AIClient2API 镜像并推送到
 
 ## AIClient2API 镜像打包
 
-管理系统不构建镜像（没有使用 CodeBuild），只读取 ECR 仓库里已有的镜像。镜像在系统之外构建好再推送进来：
+节点使用 ECR 仓库里的镜像。镜像可以在管理台里构建，也可以在系统之外构建好再推送进来；几种方式都不使用 CodeBuild，产出的镜像相同：
 
 ```
 AIClient2API 源码（仓库自带的 Dockerfile）
-      │  scripts/publish-image.sh（本机）或 GitHub Actions
+      │  管理台“构建新镜像”、scripts/publish-image.sh（本机）或 GitHub Actions
       ▼
 docker buildx 多架构构建：linux/amd64 + linux/arm64
       ▼
@@ -93,7 +97,27 @@ ECR 仓库：标签 <VERSION>-<提交短哈希>，同时更新 latest
 
 镜像直接用 AIClient2API 仓库自带的 `Dockerfile` 构建，不修改源码：第一阶段用 Go 编译 TLS sidecar，第二阶段是 `node:20-alpine` 上的应用本体。配置和账号凭据不打进镜像，节点运行时把本机的 `/var/lib/kiro-node/configs` 挂载为容器的 `/app/configs`，由节点代理写入。
 
-### 方式一：脚本打包（推荐）
+### 方式一：在管理台构建（推荐）
+
+“镜像版本”页 → 构建新镜像：
+
+1. 填写版本：分支、标签或完整的 40 位提交哈希，默认 `main`。
+2. 选择架构：默认 arm64 和 x86_64 都构建，每种架构各用一台构建机。
+3. 可选：换一个源码仓库（需为 `https://` 开头的公开 Git 地址），或勾选“构建成功后设为新节点的默认镜像”。
+4. 点“开始构建”。构建记录里可以看到当前阶段，点“日志”查看构建日志，构建中可以取消。
+
+构建成功后镜像出现在下面的镜像列表里，再点“滚动升级”更新现有节点。
+
+它的工作方式：
+
+- 控制面为每种架构临时启动一台同架构的 4 vCPU 构建机（例如 arm64 用 `c8g.xlarge`，x86_64 用 `c7i.xlarge`），两台同时进行。启动脚本依次安装 Docker、获取源码、用 `docker buildx` 构建这一种架构的镜像并推送，然后关机。实例设置为关机即终止，不会留下资源。
+- 各架构都是原生构建，不经过 QEMU 模拟。全部完成后，控制面把它们合并成一个多架构镜像，打上 `<VERSION>-<提交短哈希>` 和 `latest` 两个标签。
+- 构建机把进度和日志写到制品桶的 `builds/<构建 ID>/<架构>/` 下（保留 30 天），控制面读取它们更新构建记录。构建机不能调用控制面接口，也没有入站访问。
+- 同一个提交已经构建过、且包含这次选择的全部架构时，不会重复构建，直接沿用已有的镜像。
+- 同一时间只能有一个构建。任何一种架构失败，整次构建记为失败，已推送的部分会被清理。超过 60 分钟没有结束的构建会被终止并记为失败。
+- 费用是构建机运行期间的 EC2 费用，一次构建几美分。
+
+### 方式二：脚本打包
 
 前置条件：
 
@@ -134,7 +158,7 @@ scripts/publish-image.sh --src ../AIClient2API  # 用本地源码目录构建（
 - **架构要和节点匹配**。`t4g`、`m7g` 等 Graviton 规格需要 arm64，`t3`、`m6i` 等需要 amd64。镜像缺少节点的架构时，管理台会拒绝新建节点或升级。默认两种都构建，就不用关心这一点。
 - **QEMU 会改动本机**。安装通过特权容器 `tonistiigi/binfmt` 完成，只注册本机的 binfmt_misc 处理器。撤销用 `docker run --privileged --rm tonistiigi/binfmt --uninstall 'qemu-*'`。
 
-### 方式二：GitHub Actions 自动打包（可选）
+### 方式三：GitHub Actions 自动打包（可选）
 
 适合希望 AIClient2API 每次发版自动出镜像的情况。工作流在 `VERSION` 文件变化或手动触发时运行，通过 OIDC 换取 AWS 临时凭证，不需要在 GitHub 保存长期密钥。
 
@@ -152,7 +176,7 @@ scripts/publish-image.sh --src ../AIClient2API  # 用本地源码目录构建（
 
 标签规则与脚本相同（`<VERSION>-<提交短哈希>` 加 `latest`）。
 
-### 方式三：手动打包
+### 方式四：手动打包
 
 不想用脚本时，下面几条命令与它等效（在 AIClient2API 源码目录里执行）：
 
@@ -209,9 +233,10 @@ aws ecr batch-delete-image --repository-name "$REPO" --image-ids $CHILDREN
 
 ## 使用
 
-1. **新建节点**：管理台“节点”→ 新建，选择实例规格（默认 `t4g.small`）和镜像。节点启动后约 2–3 分钟上线。
+1. **新建节点**：管理台“节点”→ 新建，选择实例规格（默认 `t4g.small`）和镜像，可以附加自定义标签。节点启动后约 2–3 分钟上线。
 2. **导入账号**：“账号”→ 导入。分配方式选“自动均衡”时，账号会分到账号最少的在线节点。
 3. **客户端接入**：“概览”页有统一出口地址、API Key 和调用示例。
+4. **验证**：在“Playground”页选模型、发一条消息，请求经统一出口到达某个节点，页面显示回复、状态码和耗时。
 
 ```bash
 curl https://<统一出口>/v1/messages \
@@ -223,11 +248,15 @@ curl https://<统一出口>/v1/messages \
 
 | 操作 | 位置 | 说明 |
 | --- | --- | --- |
+| 构建新镜像 | 镜像版本 → 构建新镜像 | 从源码构建并推送到镜像仓库，见“AIClient2API 镜像打包” |
 | 升级 AIClient2API | 镜像版本 → 滚动升级 | 逐个节点：预拉取 → 摘流 → 换容器 → 健康后重新接入。失败自动回退并暂停 |
+| 测试统一出口 | Playground | 用当前 API Key 经统一出口发请求，支持 Claude 和 OpenAI 两种接口格式、流式输出和多轮对话。请求由浏览器直接发往统一出口，落到哪个节点由负载均衡决定 |
 | 变更规格 | 节点 → 变更规格 | 摘流 → 停机 → 改规格 → 开机。只能在同一架构内变更，账号数据留在磁盘上 |
 | 迁移账号 | 账号 → 迁移 | 约 1 分钟内完成 |
 | 轮换 API Key | 设置 | 默认 60 秒后所有节点同时切换 |
 | 调整 AIClient2API 配置 | 设置 → 配置覆盖 | JSON 形式覆盖 `config.json` 的配置项，节点热加载 |
+| 调整容器日志等级 | 设置 → 容器日志；节点 → 操作 → 日志等级 | `debug`、`info`、`warn`、`error` 四档。设置页里的是所有节点的默认等级，单个节点可以另行指定（例如只对一个节点开 `debug` 排查问题）。约 30 秒内热加载，不重启容器 |
+| 给节点打标签 | 新建节点 → 标签 | 标签加到 EC2 实例和磁盘上，可用于成本分摊和资源筛选。只能在创建时设置；`Name` 和 `kiro-mgmt:` 开头的键由系统使用 |
 | 查看容器日志 | 节点详情 → 日志 | 来自 CloudWatch Logs，保留 14 天；默认隐藏健康检查请求 |
 | 开启两步验证 | 右上角账号菜单 | 用验证器应用绑定 TOTP；开启后该账号不能用于 `scripts/admin-api.sh` |
 | 打开原生管理界面 | 节点详情里的命令 | 通过 SSM 端口转发访问，不对公网开放 |

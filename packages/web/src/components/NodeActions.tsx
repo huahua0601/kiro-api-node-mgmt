@@ -1,12 +1,39 @@
-import { DownOutlined } from '@ant-design/icons';
-import type { ImageRef, ImagesResponse, InstanceTypeInfo, NodeActionRequest, NodeView, SettingsView } from '@kiro-mgmt/shared';
-import { Alert, Button, Checkbox, Dropdown, Form, Input, InputNumber, Skeleton, Space, Typography, type MenuProps } from 'antd';
+import { DeleteOutlined, DownOutlined, PlusOutlined } from '@ant-design/icons';
+import {
+  LOG_LEVELS,
+  NODE_TAG_KEY_MAX,
+  NODE_TAG_MAX_COUNT,
+  NODE_TAG_VALUE_MAX,
+  nodeTagProblem,
+  type ImageRef,
+  type ImagesResponse,
+  type InstanceTypeInfo,
+  type LogLevel,
+  type NodeActionRequest,
+  type NodeView,
+  type SettingsView,
+} from '@kiro-mgmt/shared';
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Dropdown,
+  Flex,
+  Form,
+  Input,
+  InputNumber,
+  Select,
+  Skeleton,
+  Space,
+  Typography,
+  type MenuProps,
+} from 'antd';
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import type { InstanceTypesResponse } from '../api/client';
 import { useCreateNodes, useImages, useInstanceTypes, useNodeAction, useSettings, useUpdateNode } from '../api/hooks';
 import { useConfirm } from '../lib/feedback';
-import { OP_TYPE, isOpCancellable, opStepText } from '../lib/labels';
+import { LOG_LEVEL_TEXT, OP_TYPE, isOpCancellable, opStepText } from '../lib/labels';
 import { CodeBlock, Hint, QueryError } from './common';
 import { Dialog, DialogFooter, useDialog } from './Dialog';
 import { ImagePicker, InstanceTypeSelect, imageLacksArch } from './pickers';
@@ -217,6 +244,63 @@ function NodeOpForm({ kind, node, onClose }: { kind: OpKind; node: NodeView; onC
   );
 }
 
+/** “跟随默认”在下拉框里的取值 */
+const FOLLOW_DEFAULT = 'default';
+
+function LogLevelForm({ node, onClose }: { node: NodeView; onClose: () => void }) {
+  const update = useUpdateNode();
+  const settings = useSettings();
+  const [value, setValue] = useState<LogLevel | typeof FOLLOW_DEFAULT>(node.logLevel ?? FOLLOW_DEFAULT);
+  const defaultLevel = settings.data?.logLevel;
+  const unchanged = value === (node.logLevel ?? FOLLOW_DEFAULT);
+
+  const submit = () => {
+    update.mutate(
+      { nodeId: node.nodeId, body: { logLevel: value === FOLLOW_DEFAULT ? null : value } },
+      { onSuccess: onClose },
+    );
+  };
+
+  return (
+    <Form layout="vertical" onFinish={submit}>
+      <Typography.Paragraph type="secondary">
+        控制该节点上 AIClient2API 容器输出的日志详细程度。保存后节点在下次同步时（约 30 秒内）热加载新配置，不重启容器。
+      </Typography.Paragraph>
+      <Form.Item
+        label="日志等级"
+        extra={`当前生效的等级：${node.effectiveLogLevel}${node.logLevel ? '（本节点单独指定）' : '（跟随默认）'}`}
+      >
+        <Select<LogLevel | typeof FOLLOW_DEFAULT>
+          value={value}
+          onChange={setValue}
+          options={[
+            { value: FOLLOW_DEFAULT, label: `跟随默认${defaultLevel ? `（当前为 ${defaultLevel}）` : ''}` },
+            ...LOG_LEVELS.map((level) => ({ value: level, label: LOG_LEVEL_TEXT[level] })),
+          ]}
+        />
+      </Form.Item>
+      {value === 'debug' ? (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          title="debug 等级的日志量较大，排查完问题后建议改回"
+        />
+      ) : null}
+      {value === 'warn' || value === 'error' ? (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          title="该等级下不再记录每个请求的常规日志，节点详情的“日志”页里只能看到警告和错误"
+        />
+      ) : null}
+      <Hint>默认等级在“设置”页修改，对所有没有单独指定的节点生效。</Hint>
+      <DialogFooter onCancel={onClose} okText="保存" okDisabled={unchanged} loading={update.isPending} />
+    </Form>
+  );
+}
+
 interface NodeActionsMenuProps {
   node: NodeView;
   /** 是否包含“详情”项（详情页自身不需要） */
@@ -231,6 +315,7 @@ export function NodeActionsMenu({ node, detailLink = true, size = 'small' }: Nod
   const update = useUpdateNode();
   const action = useNodeAction();
   const dialog = useDialog<OpKind>();
+  const [editingLogLevel, setEditingLogLevel] = useState(false);
 
   const { nodeId, status, op } = node;
   const label = node.name || nodeId;
@@ -280,6 +365,7 @@ export function NodeActionsMenu({ node, detailLink = true, size = 'small' }: Nod
       disabled: status !== 'online',
       title: status !== 'online' ? '仅在线节点可用' : undefined,
     },
+    { key: 'log-level', label: '日志等级', disabled: gone },
     ...(op && isOpCancellable(op.step) ? [{ key: 'cancel-op', label: '取消当前操作' }] : []),
     { type: 'divider' },
     { key: 'terminate', label: '终止', danger: true, disabled: gone || terminateBlocked, title: terminateTitle },
@@ -306,6 +392,9 @@ export function NodeActionsMenu({ node, detailLink = true, size = 'small' }: Nod
         break;
       case 'refresh-usage':
         action.mutate({ nodeId, body: { action: 'refresh-usage' } });
+        break;
+      case 'log-level':
+        setEditingLogLevel(true);
         break;
       case 'restart-container':
         confirm({
@@ -349,11 +438,19 @@ export function NodeActionsMenu({ node, detailLink = true, size = 'small' }: Nod
       >
         {dialog.value ? <NodeOpForm key={dialog.value} kind={dialog.value} node={node} onClose={dialog.hide} /> : null}
       </Dialog>
+      <Dialog open={editingLogLevel} title={`日志等级：${label}`} onClose={() => setEditingLogLevel(false)}>
+        <LogLevelForm node={node} onClose={() => setEditingLogLevel(false)} />
+      </Dialog>
     </>
   );
 }
 
 // ───────────────────────────── 新建节点 ─────────────────────────────
+
+interface TagRow {
+  key?: string;
+  value?: string;
+}
 
 interface CreateNodeValues {
   name?: string;
@@ -361,6 +458,81 @@ interface CreateNodeValues {
   instanceType: string;
   diskGb: number;
   image?: ImageRef;
+  tags?: TagRow[];
+}
+
+/** 把表单里的标签行转成键值对；键为空的行忽略 */
+function tagsFromRows(rows: TagRow[] | undefined): Record<string, string> | undefined {
+  const tags: Record<string, string> = {};
+  for (const row of rows ?? []) {
+    const key = row?.key?.trim();
+    if (key) tags[key] = row?.value?.trim() ?? '';
+  }
+  return Object.keys(tags).length > 0 ? tags : undefined;
+}
+
+/** 新建节点表单里的标签编辑区：每行一个键值对 */
+function TagRowsField() {
+  const form = Form.useFormInstance<CreateNodeValues>();
+  return (
+    <Form.Item
+      label="标签"
+      extra={`可选。会加到 EC2 实例和磁盘上，可用于成本分摊和资源筛选；最多 ${NODE_TAG_MAX_COUNT} 个，创建后不能在这里修改。`}
+      style={{ marginBottom: 16 }}
+    >
+      <Form.List name="tags">
+        {(fields, { add, remove }) => (
+          <>
+            {fields.map((field) => (
+              <Flex key={field.key} gap={8} align="start" style={{ marginBottom: 8 }}>
+                <Form.Item
+                  name={[field.name, 'key']}
+                  style={{ flex: 1, marginBottom: 0 }}
+                  validateTrigger={['onChange', 'onBlur']}
+                  rules={[
+                    {
+                      validator: (_rule, input: string | undefined) => {
+                        const key = input?.trim() ?? '';
+                        const rows = (form.getFieldValue('tags') as TagRow[] | undefined) ?? [];
+                        const value = rows[field.name]?.value?.trim() ?? '';
+                        if (!key) return value ? Promise.reject(new Error('请填写标签键')) : Promise.resolve();
+                        if (rows.filter((row) => row?.key?.trim() === key).length > 1) {
+                          return Promise.reject(new Error('标签键重复'));
+                        }
+                        const problem = nodeTagProblem(key, value);
+                        return problem ? Promise.reject(new Error(problem)) : Promise.resolve();
+                      },
+                    },
+                  ]}
+                >
+                  <Input maxLength={NODE_TAG_KEY_MAX} placeholder="键，例如 Project" autoComplete="off" aria-label="标签键" />
+                </Form.Item>
+                <Form.Item name={[field.name, 'value']} style={{ flex: 1, marginBottom: 0 }}>
+                  <Input
+                    maxLength={NODE_TAG_VALUE_MAX}
+                    placeholder="值（可留空）"
+                    autoComplete="off"
+                    aria-label="标签值"
+                    // 值变化后重新检查同一行的键（字符集、长度的问题提示显示在键下面）
+                    onChange={() => void form.validateFields([['tags', field.name, 'key']]).catch(() => undefined)}
+                  />
+                </Form.Item>
+                <Button icon={<DeleteOutlined />} aria-label="删除这个标签" title="删除这个标签" onClick={() => remove(field.name)} />
+              </Flex>
+            ))}
+            <Button
+              type="dashed"
+              icon={<PlusOutlined />}
+              disabled={fields.length >= NODE_TAG_MAX_COUNT}
+              onClick={() => add({ key: '', value: '' })}
+            >
+              添加标签
+            </Button>
+          </>
+        )}
+      </Form.List>
+    </Form.Item>
+  );
 }
 
 interface CreateNodeFieldsProps {
@@ -388,6 +560,7 @@ function CreateNodeFields({ types, settings, images, onClose }: CreateNodeFields
         instanceType: values.instanceType,
         diskGb: values.diskGb,
         image: values.image,
+        tags: tagsFromRows(values.tags),
       },
       { onSuccess: onClose },
     );
@@ -432,7 +605,9 @@ function CreateNodeFields({ types, settings, images, onClose }: CreateNodeFields
           title="还没有可用的镜像"
           description={
             <>
-              <div style={{ marginBottom: 8 }}>创建节点前需要先发布镜像到镜像仓库。在项目目录执行：</div>
+              <div style={{ marginBottom: 8 }}>
+                创建节点前需要先有镜像：到 <Link to="/images">镜像版本</Link> 页面点“构建新镜像”，或在项目目录执行：
+              </div>
               <CodeBlock code={images.publishCommand} />
             </>
           }
@@ -450,6 +625,7 @@ function CreateNodeFields({ types, settings, images, onClose }: CreateNodeFields
           title={`所选镜像不包含 ${selectedType?.arch} 架构，不能用于 ${instanceType} 节点，请换一个镜像或实例规格`}
         />
       ) : null}
+      <TagRowsField />
       <Hint>节点创建后会自动安装代理、拉取镜像并启动容器，通常需要几分钟才会变为在线。</Hint>
       <DialogFooter onCancel={onClose} okText="创建" okDisabled={noImage || lacksArch} loading={create.isPending} />
     </Form>

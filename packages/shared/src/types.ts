@@ -29,6 +29,11 @@ export interface ImageRef {
 /** 对 AIClient2API config.json 的覆盖项（键名与其配置一致） */
 export type AppConfigOverrides = Record<string, unknown>;
 
+/** AIClient2API 容器的日志等级（config.json 的 LOG_LEVEL），从详细到精简 */
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
+export const DEFAULT_LOG_LEVEL: LogLevel = 'info';
+
 export interface Settings {
   /** 所有节点共用的推理 API Key（AIClient2API 的 REQUIRED_API_KEY） */
   apiKey: string;
@@ -46,6 +51,8 @@ export interface Settings {
   requireHealthyAccount: boolean;
   /** 自动把未分配的账号分配到账号最少的在线节点 */
   autoAssign: boolean;
+  /** 所有节点容器的默认日志等级；单个节点可以另行指定 */
+  logLevel: LogLevel;
   appConfig: AppConfigOverrides;
   /** 告警邮箱（SNS 订阅） */
   alertEmail?: string;
@@ -69,6 +76,7 @@ export interface UpdateSettingsRequest {
   drainSeconds?: number;
   requireHealthyAccount?: boolean;
   autoAssign?: boolean;
+  logLevel?: LogLevel;
   appConfig?: AppConfigOverrides;
   alertEmail?: string | null;
 }
@@ -163,6 +171,10 @@ export interface NodeRecord {
   diskGb: number;
   createdAt: string;
   createdBy?: string;
+  /** 创建时附加到 EC2 实例和磁盘上的自定义标签 */
+  tags?: Record<string, string>;
+  /** 本节点容器的日志等级；不填则跟随设置里的默认等级 */
+  logLevel?: LogLevel;
   ec2State: Ec2State;
   publicIp?: string;
   privateIp?: string;
@@ -207,6 +219,10 @@ export interface NodeView extends NodeRecord {
   healthyAccountCount: number;
   /** 未接入统一出口的原因；已接入时为空 */
   outOfServiceReason?: string;
+  /** 实际下发给本节点的日志等级（节点自己的设置，否则为默认等级） */
+  effectiveLogLevel: LogLevel;
+  /** 节点容器是否已应用控制面当前下发的配置 */
+  configSynced: boolean;
 }
 
 export interface CreateNodeRequest {
@@ -216,11 +232,15 @@ export interface CreateNodeRequest {
   /** 一次创建多个，1–10 */
   count?: number;
   image?: ImageRef;
+  /** 附加到 EC2 实例和磁盘上的自定义标签；一次创建多个时每个节点都带上 */
+  tags?: Record<string, string>;
 }
 
 export interface UpdateNodeRequest {
   name?: string;
   drained?: boolean;
+  /** 本节点容器的日志等级；null 表示恢复为跟随默认等级 */
+  logLevel?: LogLevel | null;
 }
 
 export type NodeActionRequest =
@@ -454,6 +474,75 @@ export interface ImagesResponse {
   defaultImage?: ImageRef;
   /** 发布新镜像的命令示例 */
   publishCommand: string;
+}
+
+// ───────────────────────────── 镜像构建 ─────────────────────────────
+
+/** AIClient2API 官方 fork 的源码地址，构建镜像时的默认仓库 */
+export const DEFAULT_SOURCE_REPO = 'https://github.com/huahua0601/AIClient2API.git';
+
+export type ImageBuildStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
+/** launching 构建机启动中；preparing 安装工具；cloning 获取源码；building 构建并推送；done 结束 */
+export type ImageBuildPhase = 'launching' | 'preparing' | 'cloning' | 'building' | 'done';
+
+/** 一次构建里某一种架构的部分：由一台该架构的临时 EC2 构建机完成 */
+export interface ImageBuildPart {
+  arch: Arch;
+  instanceType: string;
+  instanceId?: string;
+  state: 'running' | 'succeeded' | 'failed';
+  phase: ImageBuildPhase;
+  /** 这一架构的镜像摘要（构建完成后） */
+  digest?: string;
+  message?: string;
+}
+
+/**
+ * 一次镜像构建。每种架构各用一台同架构的临时构建机原生构建（不经过模拟），
+ * 全部完成后由控制面合并成一个多架构镜像；构建机结束后自动终止。
+ */
+export interface ImageBuild {
+  id: string;
+  repoUrl: string;
+  /** 分支、标签或完整的提交哈希 */
+  ref: string;
+  archs: Arch[];
+  status: ImageBuildStatus;
+  phase: ImageBuildPhase;
+  /** 构建成功后是否设为新节点的默认镜像 */
+  setDefault: boolean;
+  parts: ImageBuildPart[];
+  createdAt: string;
+  createdBy?: string;
+  finishedAt?: string;
+  /** 以下在获取源码后才有 */
+  commit?: string;
+  version?: string;
+  tag?: string;
+  digest?: string;
+  /** 失败或取消的原因 */
+  message?: string;
+}
+
+export interface StartImageBuildRequest {
+  /** 默认 main */
+  ref?: string;
+  /** 默认 DEFAULT_SOURCE_REPO */
+  repoUrl?: string;
+  /** 默认两种架构都构建 */
+  archs?: Arch[];
+  setDefault?: boolean;
+}
+
+export interface ImageBuildsResponse {
+  builds: ImageBuild[];
+  defaultRepoUrl: string;
+}
+
+export interface ImageBuildDetail {
+  build: ImageBuild;
+  /** 各构建机日志的末尾部分 */
+  logs: Array<{ arch: Arch; log: string }>;
 }
 
 export type RolloutStatus = 'running' | 'paused' | 'completed' | 'cancelled';

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
     "synth": "cdk synth --quiet",
     "diff": "cdk diff",
     "deploy": "cdk deploy --require-approval never --outputs-file ../../outputs.json",

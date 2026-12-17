@@ -1,6 +1,7 @@
 import { isHeartbeatFresh, type AccountRecord, type NodeRecord } from '@kiro-mgmt/shared';
 import { autoAssign, completeRelease, forceUnassign } from './lib/accounts';
 import { raiseAlert } from './lib/alerts';
+import { refreshActiveBuilds } from './lib/builds';
 import {
   addEvent,
   deleteCache,
@@ -38,6 +39,8 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function handler(): Promise<void> {
   const started = Date.now();
   await tick();
+  // 没有人看着管理台时，镜像构建的收尾（成功、失败、超时）由巡检完成
+  await refreshActiveBuilds().catch((error) => console.error('refresh builds failed', error));
   while (Date.now() - started < LOOP_BUDGET_MS) {
     const [nodes, rollout] = await Promise.all([listNodes(), getRollout()]);
     const active = nodes.filter((node) => node.op);

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   accountHealthOf,
+  checkNodeTags,
+  isLogLevel,
   managedCredPath,
   nodeStatusOf,
   parseManagedCredPath,
@@ -105,5 +107,42 @@ describe('nodeStatusOf', () => {
   it('treats a recently created node without heartbeat as creating', () => {
     expect(nodeStatusOf({ ...baseNode, createdAt: new Date(now - 60_000).toISOString() }, now)).toBe('creating');
     expect(nodeStatusOf({ ...baseNode, createdAt: new Date(now - 60 * 60_000).toISOString() }, now)).toBe('offline');
+  });
+});
+
+describe('checkNodeTags', () => {
+  it('accepts ordinary tags and trims values', () => {
+    expect(checkNodeTags({ Project: ' kiro ', 'cost-center': 'A/B:12', 环境: '生产', Owner: 'ops@example.com', Empty: '' })).toEqual({
+      tags: { Project: 'kiro', 'cost-center': 'A/B:12', 环境: '生产', Owner: 'ops@example.com', Empty: '' },
+    });
+    expect(checkNodeTags(undefined)).toEqual({ tags: {} });
+  });
+
+  it('rejects keys reserved by AWS or by this system', () => {
+    expect(checkNodeTags({ 'aws:cloudformation:stack-name': 'x' }).problem).toContain('aws:');
+    expect(checkNodeTags({ 'AWS:foo': 'x' }).problem).toContain('aws:');
+    expect(checkNodeTags({ Name: 'x' }).problem).toContain('系统使用');
+    expect(checkNodeTags({ 'kiro-mgmt:stack': 'Other' }).problem).toContain('系统使用');
+    expect(checkNodeTags({ 'Kiro-Mgmt:stack': 'Other' }).problem).toContain('系统使用');
+  });
+
+  it('rejects malformed input', () => {
+    expect(checkNodeTags({ '': 'x' }).problem).toBeDefined();
+    expect(checkNodeTags({ ' padded': 'x' }).problem).toBeDefined();
+    expect(checkNodeTags({ ['k'.repeat(128)]: 'x' }).problem).toBeDefined();
+    expect(checkNodeTags({ key: 'v'.repeat(256) }).problem).toBeDefined();
+    expect(checkNodeTags({ key: 'a,b' }).problem).toContain('不支持的字符');
+    expect(checkNodeTags({ 'ke<y': 'v' }).problem).toContain('不支持的字符');
+    expect(checkNodeTags({ key: 1 }).problem).toBeDefined();
+    expect(checkNodeTags(['a']).problem).toBeDefined();
+    expect(checkNodeTags(Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`k${i}`, 'v']))).problem).toContain('最多');
+    expect(checkNodeTags(Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, 'v']))).problem).toBeUndefined();
+  });
+});
+
+describe('isLogLevel', () => {
+  it('accepts only the four levels AIClient2API understands', () => {
+    expect(['debug', 'info', 'warn', 'error'].every(isLogLevel)).toBe(true);
+    expect([undefined, null, '', 'INFO', 'trace', 1].some(isLogLevel)).toBe(false);
   });
 });

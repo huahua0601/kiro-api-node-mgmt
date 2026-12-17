@@ -1,7 +1,9 @@
 import {
   HEARTBEAT_TIMEOUT_SECONDS,
+  LOG_LEVELS,
   type AccountHealth,
   type AccountRecord,
+  type LogLevel,
   type NodeRecord,
   type NodeStatus,
 } from './types';
@@ -90,4 +92,57 @@ export function maskSecret(value: string | undefined, visible = 4): string {
   if (!value) return '';
   if (value.length <= visible * 2) return '*'.repeat(value.length);
   return `${value.slice(0, visible)}…${value.slice(-visible)}`;
+}
+
+export function isLogLevel(value: unknown): value is LogLevel {
+  return typeof value === 'string' && (LOG_LEVELS as readonly string[]).includes(value);
+}
+
+// ───────────────────────────── 节点标签 ─────────────────────────────
+
+/** 每个节点最多可附加的自定义标签数（EC2 上限 50 个，其余留给系统标签） */
+export const NODE_TAG_MAX_COUNT = 40;
+export const NODE_TAG_KEY_MAX = 127;
+export const NODE_TAG_VALUE_MAX = 255;
+/** 系统自己使用的标签：Name 和以该前缀开头的键 */
+export const NODE_TAG_RESERVED_PREFIX = 'kiro-mgmt:';
+
+/** AWS 各服务通用的标签字符集：字母、数字、空格和 _ . : / = + - @ */
+const TAG_TEXT = /^[\p{L}\p{N}\p{Zs}_.:/=+\-@]*$/u;
+
+/** 检查一个标签；返回问题描述，没有问题时返回 undefined */
+export function nodeTagProblem(key: string, value: string): string | undefined {
+  if (key.length === 0) return '标签键不能为空';
+  if (key !== key.trim()) return `标签键「${key}」首尾不能有空格`;
+  if (key.length > NODE_TAG_KEY_MAX) return `标签键「${key.slice(0, 20)}…」超过 ${NODE_TAG_KEY_MAX} 个字符`;
+  if (value.length > NODE_TAG_VALUE_MAX) return `标签「${key}」的值超过 ${NODE_TAG_VALUE_MAX} 个字符`;
+  if (/^aws:/i.test(key)) return `标签键「${key}」不能以 aws: 开头（AWS 保留）`;
+  if (key === 'Name' || key.toLowerCase().startsWith(NODE_TAG_RESERVED_PREFIX)) {
+    return `标签键「${key}」由系统使用，不能自定义`;
+  }
+  if (!TAG_TEXT.test(key) || !TAG_TEXT.test(value)) {
+    return `标签「${key}」含有不支持的字符，只能使用字母、数字、空格和 _ . : / = + - @`;
+  }
+  return undefined;
+}
+
+/**
+ * 校验并规范化一组节点标签（去掉值首尾的空格）。
+ * 有问题时返回第一个问题的描述。
+ */
+export function checkNodeTags(input: unknown): { tags: Record<string, string>; problem?: string } {
+  if (input === undefined || input === null) return { tags: {} };
+  if (typeof input !== 'object' || Array.isArray(input)) return { tags: {}, problem: '标签必须是键值对' };
+  const tags: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(input as Record<string, unknown>)) {
+    if (typeof raw !== 'string') return { tags: {}, problem: `标签「${key}」的值必须是文本` };
+    const value = raw.trim();
+    const problem = nodeTagProblem(key, value);
+    if (problem) return { tags: {}, problem };
+    tags[key] = value;
+  }
+  if (Object.keys(tags).length > NODE_TAG_MAX_COUNT) {
+    return { tags: {}, problem: `最多可添加 ${NODE_TAG_MAX_COUNT} 个标签` };
+  }
+  return { tags };
 }

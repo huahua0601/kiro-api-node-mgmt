@@ -1,10 +1,22 @@
-import { APP_PORT, KIRO_PROVIDER_TYPE, type AppConfigOverrides, type Settings } from '@kiro-mgmt/shared';
+import {
+  APP_PORT,
+  DEFAULT_LOG_LEVEL,
+  KIRO_PROVIDER_TYPE,
+  isLogLevel,
+  type AppConfigOverrides,
+  type LogLevel,
+  type NodeRecord,
+  type Settings,
+} from '@kiro-mgmt/shared';
 import { sha256Hex } from '@kiro-mgmt/shared/node';
 import { stableStringify } from '@kiro-mgmt/shared';
 import { env } from './env';
 
-/** 由系统固定、不允许覆盖的 AIClient2API 配置项 */
-export const PROTECTED_CONFIG_KEYS = ['REQUIRED_API_KEY', 'SERVER_PORT', 'HOST', 'PROVIDER_POOLS_FILE_PATH'];
+/**
+ * 不允许通过“配置覆盖”修改的 AIClient2API 配置项：前四个由系统固定，
+ * LOG_LEVEL 有专门的设置（默认等级 + 单个节点的等级）。
+ */
+export const PROTECTED_CONFIG_KEYS = ['REQUIRED_API_KEY', 'SERVER_PORT', 'HOST', 'PROVIDER_POOLS_FILE_PATH', 'LOG_LEVEL'];
 
 /** 系统下发给每个节点的基础配置（API Key 另行注入） */
 export const BASE_APP_CONFIG: Record<string, unknown> = {
@@ -18,7 +30,6 @@ export const BASE_APP_CONFIG: Record<string, unknown> = {
   REQUEST_MAX_RETRIES: 3,
   MAX_ERROR_COUNT: 10,
   PROMPT_LOG_MODE: 'none',
-  LOG_LEVEL: 'info',
   // 节点代理通过本机管理接口登录，放宽两次登录的最小间隔
   LOGIN_MIN_INTERVAL: 1000,
   UI_ENABLED: true,
@@ -33,11 +44,21 @@ export function sanitizeAppConfig(overrides: AppConfigOverrides | undefined): Ap
   return clean;
 }
 
+/** 节点容器实际使用的日志等级：节点自己的设置优先，否则用默认等级 */
+export function effectiveLogLevel(settings: Settings, node?: Pick<NodeRecord, 'logLevel'>): LogLevel {
+  if (isLogLevel(node?.logLevel)) return node.logLevel;
+  return isLogLevel(settings.logLevel) ? settings.logLevel : DEFAULT_LOG_LEVEL;
+}
+
 /** 生成写入节点 configs/config.json 的完整内容及其哈希 */
-export function buildAppConfig(settings: Settings): { config: Record<string, unknown>; configHash: string } {
+export function buildAppConfig(
+  settings: Settings,
+  node?: Pick<NodeRecord, 'logLevel'>,
+): { config: Record<string, unknown>; configHash: string } {
   const config: Record<string, unknown> = {
     ...BASE_APP_CONFIG,
     ...sanitizeAppConfig(settings.appConfig),
+    LOG_LEVEL: effectiveLogLevel(settings, node),
     REQUIRED_API_KEY: settings.apiKey,
     SERVER_PORT: APP_PORT,
     HOST: '0.0.0.0',

@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
 import {
+  BatchDeleteImageCommand,
   BatchGetImageCommand,
   DescribeImagesCommand,
   ECRClient,
   GetDownloadUrlForLayerCommand,
+  PutImageCommand,
   type ImageDetail,
 } from '@aws-sdk/client-ecr';
 import type { Arch, ImageInfo, ImageRef } from '@kiro-mgmt/shared';
@@ -183,3 +186,71 @@ export function assertArchSupported(archs: Arch[], arch: Arch, imageLabel: strin
     throw badRequest(`镜像 ${imageLabel} 不包含 ${arch} 架构（仅有 ${archs.join('、')}），请换一个镜像或实例规格`);
   }
 }
+
+// ───────────────────────────── 合并多架构镜像 ─────────────────────────────
+
+const OCI_MANIFEST = 'application/vnd.oci.image.manifest.v1+json';
+const OCI_INDEX = 'application/vnd.oci.image.index.v1+json';
+const DOCKER_MANIFEST_LIST = 'application/vnd.docker.distribution.manifest.list.v2+json';
+/** 镜像清单里的架构名 */
+const MANIFEST_ARCH: Record<Arch, string> = { arm64: 'arm64', x86_64: 'amd64' };
+
+/**
+ * 把各架构单独构建、按摘要推送的镜像合并成一个多架构镜像，并打上给定的标签。
+ * 返回多架构镜像（索引）的摘要。已有同名标签时，标签会改为指向新的镜像。
+ */
+export async function combineImages(parts: Array<{ arch: Arch; digest: string }>, tags: string[]): Promise<string> {
+  const result = await ecr.send(
+    new BatchGetImageCommand({
+      repositoryName: env.ecrRepositoryName,
+      imageIds: parts.map((part) => ({ imageDigest: part.digest })),
+      acceptedMediaTypes: MANIFEST_MEDIA_TYPES,
+    }),
+  );
+  const manifests = parts.map((part) => {
+    const image = result.images?.find((item) => item.imageId?.imageDigest === part.digest);
+    if (!image?.imageManifest) throw new Error(`镜像仓库里找不到 ${part.arch} 架构的构建结果`);
+    const mediaType =
+      image.imageManifestMediaType ?? (JSON.parse(image.imageManifest) as { mediaType?: string }).mediaType ?? OCI_MANIFEST;
+    return {
+      mediaType,
+      digest: part.digest,
+      size: Buffer.byteLength(image.imageManifest),
+      platform: { architecture: MANIFEST_ARCH[part.arch], os: 'linux' },
+    };
+  });
+  const indexType = manifests.every((item) => item.mediaType === OCI_MANIFEST) ? OCI_INDEX : DOCKER_MANIFEST_LIST;
+  const body = JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests });
+  for (const tag of tags) {
+    try {
+      await ecr.send(
+        new PutImageCommand({
+          repositoryName: env.ecrRepositoryName,
+          imageManifest: body,
+          imageManifestMediaType: indexType,
+          imageTag: tag,
+        }),
+      );
+    } catch (error) {
+      // 同一内容、同一标签已经存在（例如重复收尾）
+      if ((error as { name?: string }).name !== 'ImageAlreadyExistsException') throw error;
+    }
+  }
+  return `sha256:${createHash('sha256').update(body).digest('hex')}`;
+}
+
+/** 尽力删除不再需要的镜像（例如构建失败后留下的单架构镜像）；删不掉不算错误 */
+export async function deleteImages(digests: string[]): Promise<void> {
+  if (digests.length === 0) return;
+  try {
+    await ecr.send(
+      new BatchDeleteImageCommand({
+        repositoryName: env.ecrRepositoryName,
+        imageIds: digests.map((imageDigest) => ({ imageDigest })),
+      }),
+    );
+  } catch (error) {
+    console.warn('Failed to delete images', digests, error);
+  }
+}
+

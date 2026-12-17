@@ -31,6 +31,13 @@ export const env = {
   get nodeRoleName() {
     return read('NODE_ROLE_NAME');
   },
+  /** 镜像构建机使用的安全组（没有入站规则）与实例配置文件 */
+  get builderSecurityGroupId() {
+    return read('BUILDER_SECURITY_GROUP_ID');
+  },
+  get builderInstanceProfileArn() {
+    return read('BUILDER_INSTANCE_PROFILE_ARN');
+  },
   get targetGroupArn() {
     return read('TARGET_GROUP_ARN');
   },

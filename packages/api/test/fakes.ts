@@ -5,6 +5,8 @@
 import type {
   AccountRecord,
   EventRecord,
+  ImageBuild,
+  InstanceTypeInfo,
   KiroCredential,
   NodeRecord,
   Rollout,
@@ -55,6 +57,7 @@ export class World {
     drainSeconds: 300,
     requireHealthyAccount: true,
     autoAssign: true,
+    logLevel: 'info',
     appConfig: {},
     updatedAt: '2026-01-01T00:00:00.000Z',
   };
@@ -72,6 +75,16 @@ export class World {
   instances = new Map<string, { state: string; instanceType?: string }>();
   calls: string[] = [];
   alerts: string[] = [];
+  builds = new Map<string, ImageBuild>();
+  builderScripts: string[] = [];
+  /** 让这一架构的构建机启动失败 */
+  failBuilderLaunch?: string;
+  failCombine = false;
+  /** S3 里的对象（镜像构建机写入的状态与日志） */
+  objects = new Map<string, string>();
+  /** ECR 里存在的镜像摘要 → 标签 */
+  images = new Map<string, string>();
+  instanceTypes: InstanceTypeInfo[] = [];
 
   addNode(node: Partial<NodeRecord> & { nodeId: string }): NodeRecord {
     const full: NodeRecord = {
@@ -194,6 +207,16 @@ export const dbFake = {
   putRollout: async (rollout: Rollout) => {
     world.rollout = clone(rollout);
   },
+  listBuilds: async () => [...world.builds.values()].sort((a, b) => b.id.localeCompare(a.id)).map(clone),
+  getBuild: async (id: string) => clone(world.builds.get(id)),
+  createBuild: async (build: ImageBuild) => void world.builds.set(build.id, clone(build)),
+  updateBuild: async (id: string, set: Partial<ImageBuild>, condition?: Condition) => {
+    const build = world.builds.get(id);
+    if (!build || !evaluate(condition, build as unknown as Record<string, unknown>)) return false;
+    patch(build, set, []);
+    return true;
+  },
+
   getCache: async (key: string) => clone(world.cache.get(key)),
   putCache: async (key: string, value: unknown) => void world.cache.set(key, clone(value)),
   deleteCache: async (key: string) => void world.cache.delete(key),
@@ -228,7 +251,15 @@ export const ec2Fake = {
     world.instances.get(id)!.instanceType = type;
   },
   getInstanceType: async (type: string) => ({ type, vcpu: 2, memoryGiB: 2, arch: 'arm64', burstable: true, azs: ['us-east-1a'] }),
-  listInstanceTypes: async () => [],
+  listInstanceTypes: async () => world.instanceTypes,
+  runBuilder: async (params: { buildId: string; arch: string; instanceType: InstanceTypeInfo; userData: string }) => {
+    if (world.failBuilderLaunch === params.arch) throw new Error('InsufficientInstanceCapacity');
+    const id = `i-builder-${params.arch}-${world.calls.filter((call) => call.startsWith('run-builder:')).length + 1}`;
+    world.calls.push(`run-builder:${params.arch}:${params.instanceType.type}`);
+    world.instances.set(id, { state: 'running', instanceType: params.instanceType.type });
+    world.builderScripts.push(params.userData);
+    return id;
+  },
   getNodeSubnets: async () => [{ subnetId: 'subnet-1', az: 'us-east-1a' }],
   runNode: async () => ({ instanceId: 'i-new', az: 'us-east-1a' }),
 };
@@ -253,4 +284,37 @@ export const alertsFake = {
     await dbFake.addEvent({ level: 'warn', ...event });
   },
   syncAlertEmail: async () => undefined,
+};
+
+/** 代替 lib/images：只认 world.images 里登记过的摘要 */
+export const imagesFake = {
+  resolveImage: async (input: { digest?: string }) => {
+    const tag = input.digest ? world.images.get(input.digest) : undefined;
+    if (!tag) throw new Error('image not found');
+    return { image: { ref: `repo@${input.digest}`, label: tag, digest: input.digest, source: 'ecr' as const }, archs: [] };
+  },
+  combineImages: async (parts: Array<{ arch: string; digest: string }>, tags: string[]) => {
+    world.calls.push(`combine:${parts.map((part) => `${part.arch}=${part.digest.slice(7, 11)}`).join(',')}:${tags.join(',')}`);
+    if (world.failCombine) throw new Error('registry unavailable');
+    const digest = `sha256:${'e'.repeat(64)}`;
+    world.images.set(digest, tags[0]!);
+    return digest;
+  },
+  deleteImages: async (digests: string[]) => {
+    if (digests.length > 0) world.calls.push(`delete-images:${digests.map((digest) => digest.slice(7, 11)).join(',')}`);
+  },
+};
+
+/** 代替 @aws-sdk/client-s3：GetObject 从 world.objects 读取 */
+export const s3Fake = {
+  S3Client: class {
+    async send(command: { input: { Key: string } }) {
+      const body = world.objects.get(command.input.Key);
+      if (body === undefined) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
+      return { Body: { transformToString: async () => body } };
+    }
+  },
+  GetObjectCommand: class {
+    constructor(readonly input: { Key: string }) {}
+  },
 };

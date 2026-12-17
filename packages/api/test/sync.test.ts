@@ -175,6 +175,22 @@ describe('handleSync', () => {
     expect(world.targets.has('i-1')).toBe(false);
   });
 
+  it('sends each node its own log level and asks for a quick follow-up until it is applied', async () => {
+    world.settings.logLevel = 'warn';
+    world.nodes.get('i-2')!.logLevel = 'debug';
+    const first = await handleSync('i-1', request());
+    const second = await handleSync('i-2', request());
+    expect(first.container.config.LOG_LEVEL).toBe('warn');
+    expect(second.container.config.LOG_LEVEL).toBe('debug');
+    expect(first.container.configHash).not.toBe(second.container.configHash);
+    expect(second.syncIntervalSeconds).toBeLessThan(30);
+    const applied = await handleSync(
+      'i-2',
+      request([], { container: { state: 'running', image: image.ref, healthy: true, apiReady: true, configHash: second.container.configHash } }),
+    );
+    expect(applied.syncIntervalSeconds).toBe(30);
+  });
+
   it('offers a self-update when the agent version differs', async () => {
     const same = await handleSync('i-1', request());
     expect(same.agent).toBeUndefined();
