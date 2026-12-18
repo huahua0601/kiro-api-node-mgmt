@@ -16,6 +16,7 @@ process.env.AGENT_SHA256 = 'abc';
 
 const { handleSync } = await import('../src/lib/sync');
 const { moveAccount } = await import('../src/lib/accounts');
+const { setAccountModels } = await import('../src/lib/routesAccounts');
 
 const image = { ref: 'repo@sha256:1111', label: 'v1', source: 'ecr' as const };
 let world: World;
@@ -51,6 +52,38 @@ beforeEach(() => {
 describe('handleSync', () => {
   it('rejects nodes that are not registered', async () => {
     await expect(handleSync('i-unknown', request())).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('sends each account its blocked models, expanded with the aliases the node reported', async () => {
+    const models = ['claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-7', 'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929'];
+    const running = { state: 'running' as const, image: image.ref, healthy: true, apiReady: true };
+    const limited = world.addAccount({ accountId: 'a1', nodeId: 'i-1', blockedModels: ['claude-haiku-4-5', 'claude-opus-4-7'] });
+    const open = world.addAccount({ accountId: 'a2', nodeId: 'i-1' });
+    const reports = [report('a1', 1, limited.credHash), report('a2', 1, open.credHash)];
+
+    // 节点还没上报模型清单：只下发规范名，健康检查模型保持默认
+    const before = await handleSync('i-1', request(reports));
+    expect(before.accounts.find((item) => item.accountId === 'a1')).toMatchObject({
+      blockedModels: ['claude-haiku-4-5', 'claude-opus-4-7'],
+      checkModel: 'claude-haiku-4-5',
+    });
+
+    const response = await handleSync('i-1', request(reports, { container: { ...running, models } }));
+    expect(response.accounts.find((item) => item.accountId === 'a1')).toMatchObject({
+      blockedModels: ['claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-7'],
+      // 默认的健康检查模型被禁用了，换成账号还能用的
+      checkModel: 'claude-sonnet-4-5',
+    });
+    expect(response.accounts.find((item) => item.accountId === 'a2')).toMatchObject({
+      blockedModels: [],
+      checkModel: 'claude-haiku-4-5',
+    });
+    expect(world.nodes.get('i-1')!.container?.models).toEqual(models);
+
+    // 这一轮没带模型清单（容器重启中）：沿用上次的
+    const later = await handleSync('i-1', request(reports));
+    expect(later.accounts.find((item) => item.accountId === 'a1')!.blockedModels).toContain('claude-haiku-4-5-20251001');
+    expect(world.nodes.get('i-1')!.container?.models).toEqual(models);
   });
 
   it('pushes the credential to a node that does not have the account yet, then stops pushing', async () => {
@@ -204,5 +237,62 @@ describe('handleSync', () => {
     const response = await handleSync('i-1', request());
     expect(response.syncIntervalSeconds).toBeLessThanOrEqual(12);
     expect(response.container.config.REQUIRED_API_KEY).toBe('sk-test');
+  });
+});
+
+describe('setAccountModels', () => {
+  const models = ['claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-7', 'claude-sonnet-4-5'];
+
+  beforeEach(() => {
+    world.nodes.get('i-1')!.container = { state: 'running', healthy: true, apiReady: true, models };
+  });
+
+  it('blocks and restores only the listed models, leaving the rest of each account as it was', async () => {
+    world.addAccount({ accountId: 'a1', nodeId: 'i-1', blockedModels: ['claude-opus-4-7'] });
+    world.addAccount({ accountId: 'a2', nodeId: 'i-1' });
+    world.addAccount({ accountId: 'a3', nodeId: 'i-1', blockedModels: ['claude-haiku-4-5'] });
+
+    const result = await setAccountModels(
+      { accountIds: ['a1', 'a2'], block: ['claude-sonnet-4-5'], unblock: ['claude-opus-4-7'] },
+      'tester',
+    );
+    // a1 两项都变了；a2 本来就没有禁用 opus，只新增了 sonnet
+    expect(result.affected).toBe(2);
+    expect(world.accounts.get('a1')!.blockedModels).toEqual(['claude-sonnet-4-5']);
+    expect(world.accounts.get('a2')!.blockedModels).toEqual(['claude-sonnet-4-5']);
+    expect(world.accounts.get('a3')!.blockedModels).toEqual(['claude-haiku-4-5']);
+    expect(world.eventTypes()).toContain('account.models-changed');
+  });
+
+  it('stores base names, clears the list when nothing is blocked any more, and skips unchanged accounts', async () => {
+    world.addAccount({ accountId: 'a1', nodeId: 'i-1' });
+    await setAccountModels({ accountIds: ['a1'], block: ['claude-haiku-4-5-20251001'] }, 'tester');
+    expect(world.accounts.get('a1')!.blockedModels).toEqual(['claude-haiku-4-5']);
+
+    const again = await setAccountModels({ accountIds: ['a1'], block: ['claude-haiku-4-5'] }, 'tester');
+    expect(again.affected).toBe(0);
+
+    await setAccountModels({ accountIds: ['a1'], unblock: ['claude-haiku-4-5'] }, 'tester');
+    expect(world.accounts.get('a1')!.blockedModels).toBeUndefined();
+  });
+
+  it('rejects bad requests without changing anything', async () => {
+    world.addAccount({ accountId: 'a1', nodeId: 'i-1', blockedModels: ['claude-opus-4-7'] });
+    world.addAccount({ accountId: 'a2', nodeId: 'i-1', blockedModels: ['claude-opus-4-7', 'claude-sonnet-4-5'] });
+
+    await expect(setAccountModels({ accountIds: [], block: ['claude-opus-4-7'] }, 'tester')).rejects.toMatchObject({ status: 400 });
+    await expect(setAccountModels({ accountIds: ['a1'] }, 'tester')).rejects.toMatchObject({ status: 400 });
+    await expect(setAccountModels({ accountIds: ['a1'], block: ['bad name'] }, 'tester')).rejects.toMatchObject({ status: 400 });
+    await expect(
+      setAccountModels({ accountIds: ['a1'], block: ['claude-opus-4-7'], unblock: ['claude-opus-4-7'] }, 'tester'),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(setAccountModels({ accountIds: ['missing'], block: ['claude-opus-4-7'] }, 'tester')).rejects.toMatchObject({ status: 404 });
+
+    // a2 会被禁用全部模型：整批都不保存，包括本来可以保存的 a1
+    await expect(
+      setAccountModels({ accountIds: ['a1', 'a2'], block: ['claude-haiku-4-5'] }, 'tester'),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(world.accounts.get('a1')!.blockedModels).toEqual(['claude-opus-4-7']);
+    expect(world.accounts.get('a2')!.blockedModels).toEqual(['claude-opus-4-7', 'claude-sonnet-4-5']);
   });
 });

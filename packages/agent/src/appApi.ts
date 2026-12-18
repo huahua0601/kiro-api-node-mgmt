@@ -18,6 +18,10 @@ export interface PoolEntry {
   usageCount?: number;
   needsRefresh?: boolean;
   activeRequests?: number;
+  /** 不让这个账号处理的模型；选账号时按请求里的模型名逐字比对 */
+  notSupportedModels?: string[];
+  /** 健康检查使用的模型 */
+  checkModelName?: string;
   [key: string]: unknown;
 }
 
@@ -173,6 +177,12 @@ export class AppApi {
       5 * 60_000,
     );
     return data.instances ?? [];
+  }
+
+  /** 当前镜像提供的 Kiro 模型名（含带日期后缀的别名） */
+  async kiroModels(): Promise<string[]> {
+    const data = await this.request<{ models?: unknown }>('GET', `/api/provider-models/${KIRO_PROVIDER_TYPE}`);
+    return Array.isArray(data.models) ? data.models.filter((model): model is string => typeof model === 'string') : [];
   }
 
   async appVersion(): Promise<string | undefined> {

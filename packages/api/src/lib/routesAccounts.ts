@@ -1,4 +1,6 @@
 import {
+  checkBlockedModels,
+  groupModels,
   isHeartbeatFresh,
   randomId,
   type AccountRecord,
@@ -12,6 +14,7 @@ import {
   type MoveAccountRequest,
   type NodeCommand,
   type NodeRecord,
+  type SetAccountModelsRequest,
   type StartDeviceLoginRequest,
   type UpdateAccountRequest,
 } from '@kiro-mgmt/shared';
@@ -208,6 +211,65 @@ async function queueCommands(
   return queued;
 }
 
+/** 调整一批账号禁用的模型，返回实际有变化的账号数 */
+export async function setAccountModels(body: SetAccountModelsRequest, actor: string): Promise<{ affected: number }> {
+  const ids = new Set(Array.isArray(body.accountIds) ? body.accountIds.map(String) : []);
+  if (ids.size === 0) throw badRequest('请选择要调整的账号');
+  const block = checkBlockedModels(body.block);
+  const unblock = checkBlockedModels(body.unblock);
+  const problem = block.problem ?? unblock.problem;
+  if (problem) throw badRequest(problem);
+  if (block.models.length === 0 && unblock.models.length === 0) throw badRequest('没有要调整的模型');
+  const both = block.models.filter((model) => unblock.models.includes(model));
+  if (both.length > 0) throw badRequest(`模型 ${both.join('、')} 不能同时禁用和恢复`);
+
+  const [all, nodes] = await Promise.all([listAccounts(), listNodes()]);
+  const selected = all.filter((account) => ids.has(account.accountId));
+  if (selected.length === 0) throw notFound('账号不存在');
+  // 各节点上报的模型清单合在一起，用来发现“把全部模型都禁用了”
+  const known = new Set(nodes.flatMap((node) => groupModels(node.container?.models).map((group) => group.name)));
+
+  const changes: { account: AccountRecord; models: string[] }[] = [];
+  for (const account of selected) {
+    const next = new Set(account.blockedModels ?? []);
+    for (const model of block.models) next.add(model);
+    for (const model of unblock.models) next.delete(model);
+    const { models, problem: limit } = checkBlockedModels([...next]);
+    if (limit) throw badRequest(`账号 ${account.name}：${limit}`);
+    if (models.join('\n') === [...(account.blockedModels ?? [])].sort().join('\n')) continue;
+    if (known.size > 0 && [...known].every((model) => next.has(model))) {
+      throw badRequest(`账号 ${account.name} 的全部模型都会被禁用。不想让它处理任何请求时，请改为停用账号`);
+    }
+    changes.push({ account, models });
+  }
+
+  let affected = 0;
+  for (const { account, models } of changes) {
+    const saved =
+      models.length > 0
+        ? await updateAccount(account.accountId, { blockedModels: models })
+        : await updateAccount(account.accountId, {}, ['blockedModels']);
+    if (saved) affected++;
+  }
+  if (affected > 0) {
+    const what = [
+      block.models.length > 0 ? `禁用 ${block.models.join('、')}` : '',
+      unblock.models.length > 0 ? `恢复 ${unblock.models.join('、')}` : '',
+    ]
+      .filter(Boolean)
+      .join('；');
+    const single = changes.length === 1 ? changes[0]!.account : undefined;
+    await addEvent({
+      type: 'account.models-changed',
+      message: single ? `调整了账号 ${single.name} 可用的模型：${what}` : `调整了 ${affected} 个账号可用的模型：${what}`,
+      accountId: single?.accountId,
+      nodeId: single?.nodeId,
+      actor,
+    });
+  }
+  return { affected };
+}
+
 export function registerAccountRoutes(router: Router): void {
   router.add('GET', '/accounts', async () => {
     const [accounts, nodesById] = await Promise.all([listAccounts(), loadNodesById()]);
@@ -358,6 +420,10 @@ export function registerAccountRoutes(router: Router): void {
     await removeAccount(account, actor);
     return { ok: true };
   });
+
+  router.add('POST', '/accounts/models', async ({ event, actor }) =>
+    setAccountModels(parseBody<SetAccountModelsRequest>(event), actor),
+  );
 
   router.add('POST', '/accounts/actions', async ({ event, actor }) => {
     const body = parseBody<AccountsActionRequest>(event);

@@ -1,10 +1,11 @@
 import { DownOutlined, ImportOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import type { AccountHealth, AccountView, AccountsActionRequest } from '@kiro-mgmt/shared';
+import { modelCoverageGaps, type AccountHealth, type AccountView, type AccountsActionRequest } from '@kiro-mgmt/shared';
 import { Alert, Button, Dropdown, Flex, Input, Select, Space, Table, Typography, type MenuProps, type TableColumnsType } from 'antd';
 import { useCallback, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAccounts, useAccountsAction, useDeleteAccount, useNodes, useUpdateAccount } from '../api/hooks';
 import { accountColumns } from '../components/accountCells';
+import { AccountModelsForm } from '../components/AccountModelsForm';
 import { EditAccountForm, ExportCredentialPanel, MoveAccountsForm, ReplaceCredentialForm } from '../components/AccountDialogs';
 import { PageHeader, QueryError } from '../components/common';
 import { Dialog, useDialog } from '../components/Dialog';
@@ -18,14 +19,16 @@ const UNASSIGNED = '__none__';
 type AccountDialog =
   | { kind: 'edit'; account: AccountView }
   | { kind: 'move'; accounts: AccountView[]; bulk: boolean }
+  | { kind: 'models'; accounts: AccountView[]; bulk: boolean }
   | { kind: 'credential'; account: AccountView }
   | { kind: 'export'; account: AccountView };
 
-type RowAction = 'edit' | 'enable' | 'disable' | 'move' | 'health-check' | 'reset-health' | 'credential' | 'export' | 'delete';
+type RowAction = 'edit' | 'enable' | 'disable' | 'move' | 'models' | 'health-check' | 'reset-health' | 'credential' | 'export' | 'delete';
 
 const DIALOG_TITLE: Record<AccountDialog['kind'], string> = {
   edit: '编辑账号',
   move: '迁移账号',
+  models: '可用模型',
   credential: '更新凭据',
   export: '导出凭据',
 };
@@ -42,6 +45,7 @@ function rowMenu(account: AccountView): MenuProps['items'] {
     account.enabled ? { key: 'disable', label: '停用' } : { key: 'enable', label: '启用' },
     // 迁移中的账号也能再次迁移：更改目标，或在原节点失联时强制完成
     { key: 'move', label: migrating ? '更改迁移' : assigned ? '迁移' : '分配到节点' },
+    { key: 'models', label: '可用模型' },
     { type: 'divider' },
     {
       key: 'health-check',
@@ -145,6 +149,9 @@ export function AccountsPage() {
         case 'move':
           showDialog({ kind: 'move', accounts: [account], bulk: false });
           break;
+        case 'models':
+          showDialog({ kind: 'models', accounts: [account], bulk: false });
+          break;
         case 'credential':
           showDialog({ kind: 'credential', account });
           break;
@@ -196,6 +203,12 @@ export function AccountsPage() {
       },
     ],
     [onRowAction],
+  );
+
+  // 某个模型在某个节点上已经没有账号可以处理：落到该节点的这类请求会失败
+  const coverageGaps = useMemo(
+    () => (accounts.data && nodes.data ? modelCoverageGaps(accounts.data, nodes.data) : []),
+    [accounts.data, nodes.data],
   );
 
   const current = dialog.value;
@@ -273,6 +286,9 @@ export function AccountsPage() {
                 <Button size="small" onClick={() => dialog.show({ kind: 'move', accounts: selected, bulk: true })}>
                   迁移到…
                 </Button>
+                <Button size="small" onClick={() => dialog.show({ kind: 'models', accounts: selected, bulk: true })}>
+                  可用模型…
+                </Button>
                 <Button size="small" disabled={bulkAction.isPending} onClick={() => runBulk('enable')}>
                   启用
                 </Button>
@@ -311,6 +327,20 @@ export function AccountsPage() {
         />
       ) : null}
 
+      {coverageGaps.length > 0 ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="有模型在节点上没有账号可以处理，发到这些节点的对应请求会失败"
+          description={coverageGaps.map((gap) => (
+            <div key={gap.nodeId}>
+              节点 {gap.nodeName}：<span className="mono">{gap.models.join('、')}</span>
+            </div>
+          ))}
+        />
+      ) : null}
+
       {accounts.isError ? <QueryError error={accounts.error} onRetry={() => void accounts.refetch()} /> : null}
 
       <Table<AccountView>
@@ -341,6 +371,16 @@ export function AccountsPage() {
         {current?.kind === 'move' ? (
           <MoveAccountsForm
             accounts={current.accounts}
+            nodes={nodes.data}
+            onClose={dialog.hide}
+            onDone={current.bulk ? clearSelection : undefined}
+          />
+        ) : null}
+        {current?.kind === 'models' ? (
+          <AccountModelsForm
+            key={current.accounts.map((account) => account.accountId).join(',')}
+            accounts={current.accounts}
+            allAccounts={accounts.data ?? current.accounts}
             nodes={nodes.data}
             onClose={dialog.hide}
             onDone={current.bulk ? clearSelection : undefined}

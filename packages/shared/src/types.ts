@@ -5,6 +5,10 @@
 
 /** AIClient2API 中 Kiro 账号所在的号池类型 */
 export const KIRO_PROVIDER_TYPE = 'claude-kiro-oauth';
+/** 账号健康检查默认使用的模型；账号禁用了它时改用该账号仍可用的模型 */
+export const DEFAULT_CHECK_MODEL = 'claude-haiku-4-5';
+/** 每个账号最多可禁用的模型数 */
+export const MAX_BLOCKED_MODELS = 100;
 /** AIClient2API 容器监听端口（推理与管理接口共用） */
 export const APP_PORT = 3000;
 /** 节点代理默认同步间隔（秒） */
@@ -109,6 +113,8 @@ export interface ContainerStatus {
   /** 已应用的配置哈希 */
   configHash?: string;
   appVersion?: string;
+  /** 当前镜像提供的 Kiro 模型名（含带日期后缀的别名）；节点代理从 AIClient2API 读取 */
+  models?: string[];
 }
 
 export interface NodeSystemInfo {
@@ -342,6 +348,11 @@ export interface AccountRecord {
   source: AccountSource;
   /** 是否启用（停用后仍留在节点号池中，但不参与调度） */
   enabled: boolean;
+  /**
+   * 不让这个账号处理的模型（规范名，不带日期后缀）；为空表示全部模型可用。
+   * 下发到节点时展开成号池条目的 notSupportedModels（包含各模型带日期后缀的别名）
+   */
+  blockedModels?: string[];
   state: AccountState;
   /** 当前持有该账号的节点 */
   nodeId?: string;
@@ -434,6 +445,15 @@ export interface UpdateAccountRequest {
   name?: string;
   note?: string;
   enabled?: boolean;
+}
+
+/** 调整一个或多个账号可用的模型：只改动 block / unblock 里列出的模型，其余保持不变 */
+export interface SetAccountModelsRequest {
+  accountIds: string[];
+  /** 要禁用的模型 */
+  block?: string[];
+  /** 要恢复可用的模型 */
+  unblock?: string[];
 }
 
 export interface MoveAccountRequest {
@@ -686,6 +706,10 @@ export interface SyncDesiredAccount {
   credHash: string;
   /** 仅在节点尚无该账号或版本落后时下发 */
   credential?: KiroCredential;
+  /** 号池条目 notSupportedModels 的期望内容（已展开别名）；空数组表示全部模型可用 */
+  blockedModels?: string[];
+  /** 健康检查使用的模型（一个该账号没有禁用的模型） */
+  checkModel?: string;
 }
 
 export interface SyncDesiredContainer {

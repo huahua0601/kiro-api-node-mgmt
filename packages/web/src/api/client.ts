@@ -22,6 +22,7 @@ import type {
   Overview,
   Rollout,
   RotateApiKeyRequest,
+  SetAccountModelsRequest,
   SettingsView,
   StartDeviceLoginRequest,
   StartImageBuildRequest,
@@ -232,6 +233,8 @@ export const api = {
   deleteAccount: (accountId: string) => request<{ ok: true }>('DELETE', `/accounts/${id(accountId)}`),
   accountsAction: (body: AccountsActionRequest) =>
     request<AccountsActionResult>('POST', '/accounts/actions', { body }),
+  setAccountModels: (body: SetAccountModelsRequest) =>
+    request<{ affected: number }>('POST', '/accounts/models', { body }),
 
   listImages: (signal?: AbortSignal) => request<ImagesResponse>('GET', '/images', { signal }),
   setDefaultImage: (image: ImageRef) =>

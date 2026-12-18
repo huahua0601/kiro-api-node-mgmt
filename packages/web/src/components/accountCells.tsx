@@ -105,6 +105,28 @@ export function TokenExpiryCell({ value }: { value: string | undefined }) {
   );
 }
 
+/** 账号可以处理的模型：没有禁用任何模型时显示“全部”，否则显示禁用了几个 */
+export function AccountModelsCell({ account }: { account: AccountView }) {
+  const blocked = account.blockedModels ?? [];
+  if (blocked.length === 0) return <Typography.Text type="secondary">全部</Typography.Text>;
+  return (
+    <Tooltip
+      title={
+        <>
+          <div>不让这个账号处理：</div>
+          {blocked.map((model) => (
+            <div key={model} className="mono">
+              {model}
+            </div>
+          ))}
+        </>
+      }
+    >
+      <Tag color="warning">禁用 {blocked.length} 个</Tag>
+    </Tooltip>
+  );
+}
+
 function nodeLink(nodeId: string, name: string | undefined) {
   return (
     <Link to={`/nodes/${encodeURIComponent(nodeId)}`} title={nodeId}>
@@ -173,6 +195,12 @@ export function accountColumns(options: { showNode: boolean }): TableColumnsType
     columns.push({ title: '所在节点', key: 'node', render: (_value, account) => <AccountNodeCell account={account} /> });
   }
   columns.push(
+    {
+      title: '可用模型',
+      key: 'models',
+      sorter: (a, b) => (a.blockedModels?.length ?? 0) - (b.blockedModels?.length ?? 0),
+      render: (_value, account) => <AccountModelsCell account={account} />,
+    },
     {
       title: '用量',
       key: 'usage',

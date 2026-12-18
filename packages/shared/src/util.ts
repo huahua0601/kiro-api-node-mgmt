@@ -1,6 +1,8 @@
 import {
+  DEFAULT_CHECK_MODEL,
   HEARTBEAT_TIMEOUT_SECONDS,
   LOG_LEVELS,
+  MAX_BLOCKED_MODELS,
   type AccountHealth,
   type AccountRecord,
   type LogLevel,
@@ -145,4 +147,111 @@ export function checkNodeTags(input: unknown): { tags: Record<string, string>; p
     return { tags: {}, problem: `最多可添加 ${NODE_TAG_MAX_COUNT} 个标签` };
   }
   return { tags };
+}
+
+// ───────────────────────────── 账号可用的模型 ─────────────────────────────
+
+/** 模型的规范名：去掉末尾的日期后缀（claude-sonnet-4-5-20250929 → claude-sonnet-4-5） */
+export function modelBaseName(model: string): string {
+  return model.replace(/-\d{8}$/, '');
+}
+
+/** 一个模型及其全部名字（规范名在前，其后是带日期后缀的别名） */
+export interface ModelGroup {
+  name: string;
+  ids: string[];
+}
+
+/** 把模型名按规范名归并，保持首次出现的顺序 */
+export function groupModels(models: readonly string[] | undefined): ModelGroup[] {
+  const groups = new Map<string, Set<string>>();
+  for (const model of models ?? []) {
+    const name = modelBaseName(model);
+    if (!groups.has(name)) groups.set(name, new Set([name]));
+    groups.get(name)!.add(model);
+  }
+  return [...groups].map(([name, ids]) => ({ name, ids: [...ids] }));
+}
+
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\-]{0,99}$/;
+
+/**
+ * 校验并规范化一组要禁用的模型：转成规范名、去重、排序。
+ * 有问题时返回第一个问题的描述。
+ */
+export function checkBlockedModels(input: unknown): { models: string[]; problem?: string } {
+  if (input === undefined || input === null) return { models: [] };
+  if (!Array.isArray(input)) return { models: [], problem: '模型列表必须是数组' };
+  const models = new Set<string>();
+  for (const raw of input) {
+    if (typeof raw !== 'string' || !MODEL_NAME.test(raw.trim())) {
+      return { models: [], problem: `模型名「${String(raw).slice(0, 40)}」不正确` };
+    }
+    models.add(modelBaseName(raw.trim()));
+  }
+  if (models.size > MAX_BLOCKED_MODELS) return { models: [], problem: `最多可禁用 ${MAX_BLOCKED_MODELS} 个模型` };
+  return { models: [...models].sort() };
+}
+
+/**
+ * 把账号禁用的模型展开成号池条目的 notSupportedModels。
+ * AIClient2API 按请求里的模型名逐字比对，所以同一个模型带日期后缀的别名（取自节点上报的模型清单）要一并列出。
+ */
+export function expandBlockedModels(blocked: readonly string[] | undefined, catalog: readonly string[] | undefined): string[] {
+  const bases = new Set((blocked ?? []).map(modelBaseName));
+  if (bases.size === 0) return [];
+  const names = new Set(bases);
+  for (const model of catalog ?? []) {
+    if (bases.has(modelBaseName(model))) names.add(model);
+  }
+  return [...names].sort();
+}
+
+/** 给账号挑一个健康检查用的模型：默认模型没被禁用就用它，否则从模型清单里挑一个没被禁用的，优先轻量的 */
+export function pickCheckModel(blocked: readonly string[] | undefined, catalog: readonly string[] | undefined): string {
+  const bases = new Set((blocked ?? []).map(modelBaseName));
+  if (!bases.has(modelBaseName(DEFAULT_CHECK_MODEL))) return DEFAULT_CHECK_MODEL;
+  const allowed = groupModels(catalog)
+    .map((group) => group.name)
+    .filter((name) => !bases.has(name));
+  return (
+    allowed.find((name) => name.includes('haiku')) ??
+    allowed.find((name) => name.includes('sonnet')) ??
+    allowed[0] ??
+    DEFAULT_CHECK_MODEL
+  );
+}
+
+/** 某个节点上已经没有任何启用的账号可以处理的模型 */
+export interface ModelCoverageGap {
+  nodeId: string;
+  nodeName: string;
+  models: string[];
+}
+
+/**
+ * 找出各节点上没有账号可用的模型。统一出口不看请求里的模型，请求落到哪个节点是随机的，
+ * 所以某个模型只要在一个节点上没有可用账号，落到该节点的这类请求就会失败。
+ * 只看已分配且启用的账号；没有这类账号的节点（本来就不能处理请求）不算。
+ */
+export function modelCoverageGaps(
+  accounts: readonly Pick<AccountRecord, 'nodeId' | 'state' | 'enabled' | 'blockedModels'>[],
+  nodes: readonly Pick<NodeRecord, 'nodeId' | 'name' | 'container'>[],
+): ModelCoverageGap[] {
+  const gaps: ModelCoverageGap[] = [];
+  for (const node of nodes) {
+    const serving = accounts.filter(
+      (account) => account.nodeId === node.nodeId && account.state === 'assigned' && account.enabled,
+    );
+    if (serving.length === 0) continue;
+    const blockedSets = serving.map((account) => new Set((account.blockedModels ?? []).map(modelBaseName)));
+    // 节点还没上报模型清单时，只能检查被禁用过的模型
+    const names = new Set([
+      ...groupModels(node.container?.models).map((group) => group.name),
+      ...blockedSets.flatMap((set) => [...set]),
+    ]);
+    const models = [...names].filter((name) => blockedSets.every((set) => set.has(name)));
+    if (models.length > 0) gaps.push({ nodeId: node.nodeId, nodeName: node.name || node.nodeId, models });
+  }
+  return gaps;
 }

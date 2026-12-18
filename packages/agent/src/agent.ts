@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_CHECK_MODEL,
   KIRO_PROVIDER_TYPE,
   managedCredPath,
   parseManagedCredPath,
@@ -81,6 +82,8 @@ export class NodeAgent {
   private usageDirty = false;
   private loginRejections = 0;
   private appVersion?: { startedAt?: string; value?: string };
+  /** 模型清单随镜像和配置（自定义模型）变化：容器重启或配置重新加载后重新读取 */
+  private models?: { key: string; value: string[] };
 
   constructor(private readonly config: AgentConfig) {
     this.app = new AppApi(`http://127.0.0.1:${config.hostPort}`, () => this.state.adminPassword);
@@ -159,6 +162,13 @@ export class NodeAgent {
         this.appVersion = { startedAt: info.startedAt, value: await this.app.appVersion().catch(() => undefined) };
       }
       container.appVersion = this.appVersion?.value;
+      const modelsKey = `${info.startedAt ?? ''}:${this.state.appliedConfigHash ?? ''}`;
+      if (this.models?.key !== modelsKey) {
+        // 读取失败时不记录，下一轮再试
+        const value = await this.app.kiroModels().catch(() => undefined);
+        if (value && value.length > 0) this.models = { key: modelsKey, value };
+      }
+      if (this.models?.key === modelsKey) container.models = this.models.value;
     } catch (error) {
       if (error instanceof LoginRejectedError) {
         await this.handleLoginRejected();
@@ -516,9 +526,10 @@ export class NodeAgent {
           await this.app.addProvider({
             customName: account.name,
             KIRO_OAUTH_CREDS_FILE_PATH: managedCredPath(account.accountId),
-            checkModelName: 'claude-haiku-4-5',
+            checkModelName: account.checkModel ?? DEFAULT_CHECK_MODEL,
             checkHealth: false,
             isDisabled: !account.enabled,
+            notSupportedModels: account.blockedModels ?? [],
           });
           this.usageDirty = true;
           console.log(`[agent] added account ${account.accountId} to the pool`);
@@ -527,8 +538,22 @@ export class NodeAgent {
         if ((entry.isDisabled === true) === account.enabled) {
           await this.app.setProviderEnabled(entry.uuid, account.enabled);
         }
-        if ((entry.customName ?? '') !== account.name) {
-          await this.app.updateProvider(entry.uuid, { customName: account.name });
+        const changes: Record<string, unknown> = {};
+        if ((entry.customName ?? '') !== account.name) changes.customName = account.name;
+        // 旧版控制面不下发这两项：不动号池里现有的设置
+        if (account.blockedModels && !sameModels(entry.notSupportedModels, account.blockedModels)) {
+          changes.notSupportedModels = account.blockedModels;
+        }
+        if (account.checkModel && entry.checkModelName !== account.checkModel) {
+          changes.checkModelName = account.checkModel;
+        }
+        if (Object.keys(changes).length > 0) {
+          await this.app.updateProvider(entry.uuid, changes);
+          if (changes.notSupportedModels) {
+            console.log(
+              `[agent] account ${account.accountId}: blocked models set to ${account.blockedModels!.join(', ') || '(none)'}`,
+            );
+          }
         }
       } catch (error) {
         this.noteError(`account ${account.accountId}`, error);
@@ -643,6 +668,12 @@ export class NodeAgent {
       }
     })();
   }
+}
+
+/** 号池条目里的模型名单与期望的是否一致（不看顺序） */
+function sameModels(current: unknown, desired: string[]): boolean {
+  const have = new Set(Array.isArray(current) ? current.map(String) : []);
+  return have.size === new Set(desired).size && desired.every((model) => have.has(model));
 }
 
 async function exists(file: string): Promise<boolean> {

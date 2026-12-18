@@ -2,9 +2,12 @@ import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   DEFAULT_SYNC_INTERVAL_SECONDS,
+  expandBlockedModels,
+  pickCheckModel,
   type AccountNodeStatus,
   type AccountRecord,
   type AgentAccountReport,
+  type ContainerStatus,
   type KiroCredential,
   type NodeRecord,
   type SyncDesiredAccount,
@@ -36,6 +39,16 @@ const VOLATILE_STATUS_INTERVAL_MS = 5 * 60_000;
 
 function asArray<T>(value: T[] | undefined): T[] {
   return Array.isArray(value) ? value : [];
+}
+
+/** 节点上报的模型清单只保留合理数量的文本项 */
+const MAX_REPORTED_MODELS = 300;
+
+function reportedModels(container: ContainerStatus | undefined): string[] | undefined {
+  if (!Array.isArray(container?.models)) return undefined;
+  return container.models
+    .filter((model): model is string => typeof model === 'string' && model.length > 0 && model.length <= 100)
+    .slice(0, MAX_REPORTED_MODELS);
 }
 
 function isCredential(value: unknown): value is KiroCredential {
@@ -194,11 +207,13 @@ export async function handleSync(nodeId: string, request: SyncRequest): Promise<
   }
 
   // 6. 节点自身状态
+  // 模型清单只在管理接口可用时才读得到；这一轮没有带上（容器重启中、旧版代理）就沿用上次的
+  const models = reportedModels(request.container) ?? existing.container?.models;
   const patch: Partial<NodeRecord> = {
     lastSeenAt: nowIso,
     agentVersion: String(request.agentVersion ?? ''),
     agentStartedAt: request.agentStartedAt,
-    container: request.container,
+    container: request.container ? { ...request.container, models } : request.container,
     pulledImages: asArray(request.pulledImages).slice(0, 20),
     activeRequests: Number(request.activeRequests) || 0,
     system: request.system,
@@ -238,6 +253,8 @@ export async function handleSync(nodeId: string, request: SyncRequest): Promise<
       enabled: account.enabled,
       credVersion: account.credVersion,
       credHash: account.credHash,
+      blockedModels: expandBlockedModels(account.blockedModels, models),
+      checkModel: pickCheckModel(account.blockedModels, models),
     };
     if (needCredential.includes(account)) {
       const credential = credentials.get(account.accountId);

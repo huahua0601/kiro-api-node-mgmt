@@ -10,6 +10,7 @@ import type {
   NodeView,
   Overview,
   RotateApiKeyRequest,
+  SetAccountModelsRequest,
   SettingsView,
   StartImageBuildRequest,
   StartRolloutRequest,
@@ -324,6 +325,16 @@ export function useAccountsAction() {
       const partial = body.action === 'move' && data.affected < (body.accountIds?.length ?? 0);
       return { level: partial || data.affected === 0 ? 'warning' : 'success', text };
     },
+  });
+}
+
+export function useSetAccountModels() {
+  return useApiMutation({
+    fn: (body: SetAccountModelsRequest) => api.setAccountModels(body),
+    success: (data): Notice =>
+      data.affected > 0
+        ? { level: 'success', text: `已调整 ${data.affected} 个账号可用的模型，约 30 秒内在节点上生效` }
+        : { level: 'warning', text: '所选账号的设置没有变化' },
   });
 }
 
