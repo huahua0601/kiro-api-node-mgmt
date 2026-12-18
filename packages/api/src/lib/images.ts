@@ -174,7 +174,9 @@ export async function resolveImage(input: ImageRef | undefined): Promise<{ image
   if (!detail) throw badRequest('镜像仓库中没有这个镜像，可能已被删除');
   await loadMeta([digest]);
   const tags = detail.imageTags ?? [];
-  const label = input.label && tags.includes(input.label) ? input.label : (tags[0] ?? digest.slice(7, 19));
+  // 没有指定标签时优先用版本标签，而不是 latest
+  const fallback = tags.find((tag) => tag !== 'latest') ?? tags[0] ?? digest.slice(7, 19);
+  const label = input.label && tags.includes(input.label) ? input.label : fallback;
   return {
     image: { ref: ecrImageRef(digest), label, digest, source: 'ecr' },
     archs: metaCache.get(digest)?.archs ?? [],
@@ -254,3 +256,58 @@ export async function deleteImages(digests: string[]): Promise<void> {
   }
 }
 
+// ───────────────────────────── 删除镜像 ─────────────────────────────
+
+/** 读取多架构镜像（索引）引用的全部清单摘要，包括构建工具附带的证明清单；单架构镜像没有引用 */
+async function referencedDigests(digests: string[]): Promise<Map<string, string[]>> {
+  const references = new Map<string, string[]>();
+  for (let offset = 0; offset < digests.length; offset += 100) {
+    const result = await ecr.send(
+      new BatchGetImageCommand({
+        repositoryName: env.ecrRepositoryName,
+        imageIds: digests.slice(offset, offset + 100).map((imageDigest) => ({ imageDigest })),
+        acceptedMediaTypes: [...INDEX_MEDIA_TYPES, ...MANIFEST_MEDIA_TYPES],
+      }),
+    );
+    for (const image of result.images ?? []) {
+      const digest = image.imageId?.imageDigest;
+      if (!digest || !image.imageManifest) continue;
+      try {
+        const manifest = JSON.parse(image.imageManifest) as { manifests?: Array<{ digest?: string }> };
+        const children = (manifest.manifests ?? []).map((child) => child.digest).filter((child): child is string => Boolean(child));
+        references.set(digest, children);
+      } catch (error) {
+        console.warn('Failed to parse image manifest', digest, error);
+      }
+    }
+  }
+  return references;
+}
+
+/**
+ * 从镜像仓库删除一个镜像，连同它上面的全部标签。
+ *
+ * 多架构镜像在仓库里是一个索引加上每个平台各一个不带标签的镜像：先删索引，再删它引用的
+ * 各平台镜像。仍被仓库里其他镜像引用的平台镜像会保留。调用方负责确认镜像没有在使用。
+ */
+export async function removeImage(digest: string): Promise<void> {
+  const children = (await referencedDigests([digest])).get(digest) ?? [];
+
+  const result = await ecr.send(
+    new BatchDeleteImageCommand({ repositoryName: env.ecrRepositoryName, imageIds: [{ imageDigest: digest }] }),
+  );
+  const failure = result.failures?.[0];
+  if (failure) {
+    if (failure.failureCode === 'ImageNotFound') throw badRequest('镜像仓库中没有这个镜像，可能已被删除');
+    throw new Error(`删除镜像失败：${failure.failureReason ?? failure.failureCode ?? '未知原因'}`);
+  }
+  metaCache.delete(digest);
+  if (children.length === 0) return;
+
+  // 其他索引仍在引用的平台镜像不删（镜像仓库本身也会拒绝，这里先排除掉）
+  const otherIndexes = (await describeAll())
+    .filter((detail) => detail.imageDigest && INDEX_MEDIA_TYPES.includes(detail.imageManifestMediaType ?? ''))
+    .map((detail) => detail.imageDigest!);
+  const stillReferenced = new Set([...(await referencedDigests(otherIndexes)).values()].flat());
+  await deleteImages(children.filter((child) => !stillReferenced.has(child)));
+}

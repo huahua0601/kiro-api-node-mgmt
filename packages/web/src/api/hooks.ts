@@ -334,6 +334,13 @@ export function useSetDefaultImage() {
   });
 }
 
+export function useDeleteImage() {
+  return useApiMutation({
+    fn: (image: ImageRef) => api.deleteImage(image),
+    success: (data) => `已删除镜像 ${data.deleted.label}`,
+  });
+}
+
 export function useStartImageBuild() {
   return useApiMutation({
     fn: (body: StartImageBuildRequest) => api.startImageBuild(body),

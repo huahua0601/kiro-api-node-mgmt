@@ -3,7 +3,7 @@ import type { ImageInfo, NodeView, Rollout } from '@kiro-mgmt/shared';
 import { Alert, Button, Card, Checkbox, Descriptions, Flex, Form, Progress, Select, Space, Table, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useImages, useNodes, useRollout, useRolloutAction, useSetDefaultImage, useStartRollout } from '../api/hooks';
+import { useDeleteImage, useImages, useNodes, useRollout, useRolloutAction, useSetDefaultImage, useStartRollout } from '../api/hooks';
 import { CopyableText, CopyButton, PageHeader, QueryError } from '../components/common';
 import { ImageBuildsCard } from '../components/ImageBuilds';
 import { Dialog, DialogFooter, useDialog } from '../components/Dialog';
@@ -15,6 +15,13 @@ import { NODE_STATUS } from '../lib/labels';
 
 function isActive(rollout: Rollout | null | undefined): rollout is Rollout {
   return rollout !== null && rollout !== undefined && (rollout.status === 'running' || rollout.status === 'paused');
+}
+
+/** 镜像不能删除的原因；可以删除时返回 undefined。接口还会检查滚动升级、构建等其他情况 */
+function deleteBlocker(image: ImageInfo): string | undefined {
+  if (image.isDefault) return '默认镜像不能删除，请先把另一个镜像设为默认';
+  if (image.nodeCount > 0) return `还有 ${image.nodeCount} 个节点在使用，请先把它们升级到其他镜像`;
+  return undefined;
 }
 
 // ───────────────────────────── 滚动升级状态 ─────────────────────────────
@@ -236,6 +243,8 @@ export function ImagesPage() {
   const nodes = useNodes();
   const rollout = useRollout();
   const setDefault = useSetDefaultImage();
+  const remove = useDeleteImage();
+  const confirm = useConfirm();
   const rolloutDialog = useDialog<ImageInfo>();
 
   const nodeNames = useMemo(() => new Map((nodes.data ?? []).map((node) => [node.nodeId, node.name || node.nodeId])), [nodes.data]);
@@ -310,11 +319,50 @@ export function ImagesPage() {
             <Button size="small" type="link" onClick={() => showRollout(image)}>
               滚动升级
             </Button>
+            <Tooltip title={deleteBlocker(image)}>
+              <Button
+                size="small"
+                type="link"
+                danger
+                disabled={deleteBlocker(image) !== undefined}
+                loading={remove.isPending && remove.variables?.ref === image.ref}
+                onClick={() =>
+                  confirm({
+                    title: `删除镜像 ${image.tag}？`,
+                    content: (
+                      <>
+                        <Typography.Paragraph>
+                          镜像会从镜像仓库中删除，包含 {image.archs.length > 0 ? image.archs.join('、') : '全部'} 架构，删除后无法恢复，需要时只能重新构建。
+                        </Typography.Paragraph>
+                        {image.tags.length > 1 ? (
+                          <Typography.Paragraph>
+                            它上面的标签会一起删除：
+                            {image.tags.map((tag) => (
+                              <Tag key={tag} className="mono">
+                                {tag}
+                              </Tag>
+                            ))}
+                          </Typography.Paragraph>
+                        ) : null}
+                        <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                          节点本地已经拉取的副本不受影响。
+                        </Typography.Paragraph>
+                      </>
+                    ),
+                    okText: '删除',
+                    danger: true,
+                    onOk: () => remove.mutateAsync(imageRefOf(image)),
+                  })
+                }
+              >
+                删除
+              </Button>
+            </Tooltip>
           </Space>
         ),
       },
     ],
-    [setDefault, showRollout],
+    [setDefault, showRollout, remove, confirm],
   );
 
   return (

@@ -49,7 +49,8 @@ import {
 import { describeInstances, getInstanceType, getNodeSubnets, listInstanceTypes, runNode, startInstance } from './lib/ec2';
 import { env } from './lib/env';
 import { badRequest, conflict, notFound, parseBody, Router } from './lib/http';
-import { assertArchSupported, listImages, resolveImage } from './lib/images';
+import { assertArchSupported, listImages, removeImage, resolveImage } from './lib/images';
+import { imageDeleteBlocker } from './lib/imageUsage';
 import { setDeregistrationDelay } from './lib/lb';
 import { readContainerLogs } from './lib/logs';
 import { BASE_APP_CONFIG, buildAppConfig, effectiveLogLevel, PROTECTED_CONFIG_KEYS } from './lib/nodeConfig';
@@ -439,6 +440,18 @@ router.add('POST', '/images/default', async ({ event, actor }) => {
   await updateSettings({ defaultImage: image });
   await addEvent({ type: 'image.default', message: `默认镜像设为 ${image.label}`, actor });
   return { defaultImage: image };
+});
+
+router.add('POST', '/images/delete', async ({ event, actor }) => {
+  const body = parseBody<{ image?: ImageRef }>(event);
+  if (body.image?.source === 'external') throw badRequest('只能删除镜像仓库里的镜像');
+  const { image } = await resolveImage(body.image);
+  const [nodes, settings, rollout, builds] = await Promise.all([listNodes(), getSettings(), getRollout(), listBuilds()]);
+  const blocker = imageDeleteBlocker(image.ref, { nodes, defaultImage: settings.defaultImage, rollout, builds });
+  if (blocker) throw conflict(`不能删除镜像 ${image.label}：${blocker}`);
+  await removeImage(image.digest!);
+  await addEvent({ type: 'image.deleted', message: `删除镜像 ${image.label}（${image.digest!.slice(7, 19)}）`, actor });
+  return { deleted: image };
 });
 
 // ───────────────────────────── 镜像构建 ─────────────────────────────

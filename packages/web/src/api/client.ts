@@ -236,6 +236,7 @@ export const api = {
   listImages: (signal?: AbortSignal) => request<ImagesResponse>('GET', '/images', { signal }),
   setDefaultImage: (image: ImageRef) =>
     request<{ defaultImage: ImageRef }>('POST', '/images/default', { body: { image } }),
+  deleteImage: (image: ImageRef) => request<{ deleted: ImageRef }>('POST', '/images/delete', { body: { image } }),
 
   listImageBuilds: (signal?: AbortSignal) => request<ImageBuildsResponse>('GET', '/image-builds', { signal }),
   startImageBuild: (body: StartImageBuildRequest) => request<{ build: ImageBuild }>('POST', '/image-builds', { body }),
