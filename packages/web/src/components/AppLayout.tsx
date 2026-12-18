@@ -5,6 +5,7 @@ import {
   DashboardOutlined,
   DownOutlined,
   HistoryOutlined,
+  LockOutlined,
   LogoutOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
@@ -16,6 +17,7 @@ import { useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { PRODUCT_NAME } from '../auth/cognito';
+import { ChangePasswordDialog } from './ChangePasswordDialog';
 import { ErrorBoundary } from './ErrorBoundary';
 import { MfaDialog } from './MfaDialog';
 
@@ -31,6 +33,7 @@ const MENU_ITEMS = [
 
 /** 右上角账号菜单 */
 const USER_MENU_ITEMS: MenuProps['items'] = [
+  { key: 'password', label: '修改密码', icon: <LockOutlined /> },
   { key: 'mfa', label: '两步验证', icon: <SafetyCertificateOutlined /> },
   { type: 'divider' },
   { key: 'signOut', label: '退出登录', icon: <LogoutOutlined /> },
@@ -47,6 +50,7 @@ export function AppLayout() {
   const { state, signOut } = useAuth();
   const [signingOut, setSigningOut] = useState(false);
   const [mfaOpen, setMfaOpen] = useState(false);
+  const [passwordOpen, setPasswordOpen] = useState(false);
   const email = state.status === 'signedIn' ? state.user.email : '';
 
   const handleSignOut = () => {
@@ -55,7 +59,8 @@ export function AppLayout() {
   };
 
   const onUserMenuClick: MenuProps['onClick'] = ({ key }) => {
-    if (key === 'mfa') setMfaOpen(true);
+    if (key === 'password') setPasswordOpen(true);
+    else if (key === 'mfa') setMfaOpen(true);
     else if (key === 'signOut') handleSignOut();
   };
 
@@ -72,6 +77,7 @@ export function AppLayout() {
             <DownOutlined className="app-user-caret" />
           </Button>
         </Dropdown>
+        <ChangePasswordDialog open={passwordOpen} email={email} onClose={() => setPasswordOpen(false)} />
         <MfaDialog open={mfaOpen} email={email} onClose={() => setMfaOpen(false)} />
       </Layout.Header>
       <Layout>

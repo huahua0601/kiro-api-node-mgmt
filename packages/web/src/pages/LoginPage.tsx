@@ -3,7 +3,14 @@ import { Alert, Button, Card, Form, Input, QRCode, Spin, Typography } from 'antd
 import { useState } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
-import { PRODUCT_NAME, answerChallenge, describeLoginError, startSignIn, type LoginStep } from '../auth/cognito';
+import {
+  PASSWORD_POLICY_TEXT,
+  PRODUCT_NAME,
+  answerChallenge,
+  describeLoginError,
+  startSignIn,
+  type LoginStep,
+} from '../auth/cognito';
 import { CopyableText } from '../components/common';
 
 type Step = { kind: 'credentials' } | Exclude<LoginStep, { kind: 'done' }>;
@@ -153,7 +160,7 @@ export function LoginPage() {
             <Form.Item
               name="newPassword"
               label="新密码"
-              extra="至少 12 位，需同时包含大写字母、小写字母和数字。"
+              extra={PASSWORD_POLICY_TEXT}
               rules={[{ required: true, message: '请输入新密码' }]}
             >
               <Input.Password autoFocus autoComplete="new-password" prefix={<LockOutlined />} />

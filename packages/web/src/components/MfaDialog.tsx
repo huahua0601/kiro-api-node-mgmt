@@ -10,6 +10,7 @@ import {
   fetchTotpEnabled,
   startTotpSetup,
   verifyTotpSetup,
+  type AuthErrorInfo,
   type MfaErrorInfo,
   type TotpSetup,
 } from '../auth/cognito';
@@ -47,13 +48,14 @@ function ScriptNote({ type }: { type: 'info' | 'warning' }) {
 }
 
 interface ErrorAlertProps {
-  info: MfaErrorInfo;
+  info: AuthErrorInfo;
   /** 登录状态失效时的“重新登录” */
   onRelogin: () => void;
   onRetry?: () => void;
 }
 
-function ErrorAlert({ info, onRelogin, onRetry }: ErrorAlertProps) {
+/** 账号自助设置（两步验证、修改密码）里的错误提示；登录状态失效时给出“重新登录” */
+export function ErrorAlert({ info, onRelogin, onRetry }: ErrorAlertProps) {
   const action = info.relogin ? (
     <Button size="small" type="primary" onClick={onRelogin}>
       重新登录

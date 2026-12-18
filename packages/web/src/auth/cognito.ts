@@ -203,11 +203,13 @@ export async function disableTotp(): Promise<void> {
   await getAuth().updateMFAPreference({ totp: 'DISABLED' });
 }
 
-export interface MfaErrorInfo {
+export interface AuthErrorInfo {
   message: string;
   /** 登录状态已失效，重新登录后才能继续 */
   relogin: boolean;
 }
+
+export type MfaErrorInfo = AuthErrorInfo;
 
 /** 把两步验证设置过程中的错误转成中文提示 */
 export function describeMfaError(err: unknown): MfaErrorInfo {
@@ -259,6 +261,87 @@ const PASSWORD_POLICY_HINTS: Array<[RegExp, string]> = [
   [/symbol/i, '需包含符号'],
 ];
 
+/** Cognito 拒绝新密码时的说明（InvalidPasswordException 的英文原因转成中文） */
+function describeInvalidPassword(detail: string): string {
+  const hints = PASSWORD_POLICY_HINTS.filter(([pattern]) => pattern.test(detail)).map(([, text]) => text);
+  return `新密码不符合密码策略：${hints.length > 0 ? hints.join('、') : detail}`;
+}
+
+// ───────────────────────────── 修改密码 ─────────────────────────────
+
+/** 用户池的密码策略（与 packages/infra 里用户池的 passwordPolicy 保持一致） */
+export const PASSWORD_POLICY_TEXT = '至少 12 位，需同时包含大写字母、小写字母和数字。';
+
+/** 新密码不符合密码策略时返回原因；符合时返回 undefined。最终以 Cognito 的校验为准 */
+export function passwordPolicyViolation(password: string): string | undefined {
+  if (/^\s|\s$/.test(password)) return '新密码的开头和结尾不能是空格';
+  if (password.length > 256) return '新密码不能超过 256 位';
+  const missing: string[] = [];
+  if (password.length < 12) missing.push('至少 12 位');
+  if (!/[A-Z]/.test(password)) missing.push('包含大写字母');
+  if (!/[a-z]/.test(password)) missing.push('包含小写字母');
+  if (!/\d/.test(password)) missing.push('包含数字');
+  return missing.length > 0 ? `新密码需要${missing.join('、')}` : undefined;
+}
+
+/**
+ * 修改当前登录账号的密码（ChangePassword）。需要提供当前密码；
+ * 修改后本设备保持登录，其他设备上已有的登录也不会被退出。
+ */
+export async function changePassword(oldPassword: string, newPassword: string): Promise<void> {
+  await getAuth().updatePassword({ oldPassword, newPassword });
+}
+
+export interface PasswordErrorInfo extends AuthErrorInfo {
+  /** 错误出在哪个输入框；为空表示与具体输入无关 */
+  field?: 'oldPassword' | 'newPassword';
+}
+
+/** 把修改密码过程中的错误转成中文提示 */
+export function describePasswordError(err: unknown): PasswordErrorInfo {
+  if (!(err instanceof CognitoAuthError)) {
+    return { message: `修改失败：${err instanceof Error ? err.message : String(err)}`, relogin: false };
+  }
+  const detail = err.message ?? '';
+  switch (err.name) {
+    case 'NotAuthorizedException':
+      // 当前密码不对和令牌失效都是 NotAuthorizedException，靠原因区分
+      if (/incorrect username or password/i.test(detail)) {
+        return { message: '当前密码不正确', relogin: false, field: 'oldPassword' };
+      }
+      if (/attempts exceeded/i.test(detail)) return { message: '密码错误次数过多，请稍后再试', relogin: false };
+      return { message: '登录状态已失效，请重新登录后再修改密码', relogin: true };
+    case 'UserUnAuthenticatedException':
+    case 'TokenRevokedException':
+    case 'RefreshTokenReuseException':
+    case 'UserNotFoundException':
+    case 'UserNotConfirmedException':
+    case 'PasswordResetRequiredException':
+      return { message: '登录状态已失效，请重新登录后再修改密码', relogin: true };
+    case 'InvalidPasswordException':
+      return { message: describeInvalidPassword(detail), relogin: false, field: 'newPassword' };
+    case 'PasswordHistoryPolicyViolationException':
+      return { message: '新密码不能与最近使用过的密码相同', relogin: false, field: 'newPassword' };
+    case 'InvalidParameterException':
+      // Cognito 不接受以空白字符开头或结尾的密码，也不接受超长的密码；报错里带着是哪个参数
+      if (/previousPassword/.test(detail)) return { message: '当前密码不正确', relogin: false, field: 'oldPassword' };
+      if (/proposedPassword/.test(detail)) {
+        return { message: '新密码的格式不被接受：开头和结尾不能是空格，长度不能超过 256 位', relogin: false, field: 'newPassword' };
+      }
+      return { message: `修改失败：${detail || err.name}`, relogin: false };
+    case 'TooManyRequestsException':
+    case 'TooManyFailedAttemptsException':
+    case 'LimitExceededException':
+      // Cognito 限制每个账号修改密码的次数（输错当前密码也计入），超出后要等一段时间
+      return { message: '修改密码的尝试次数过多，请过一段时间再试', relogin: false };
+    case 'NetworkError':
+    case 'RequestTimeoutError':
+      return { message: '网络错误，无法连接 Cognito，请检查网络后重试', relogin: false };
+    default:
+      return { message: `修改失败：${detail || err.name}`, relogin: false };
+  }
+}
+
 /** 把登录过程中的错误转成中文提示 */
 export function describeLoginError(err: unknown): { message: string; restart: boolean } {
   if (err instanceof LoginError) return { message: err.message, restart: err.restart };
@@ -287,10 +370,8 @@ export function describeLoginError(err: unknown): { message: string; restart: bo
       return { message: '验证码不正确', restart: false };
     case 'ExpiredCodeException':
       return { message: '验证码已过期或已被使用，请等待下一个验证码', restart: false };
-    case 'InvalidPasswordException': {
-      const hints = PASSWORD_POLICY_HINTS.filter(([pattern]) => pattern.test(detail)).map(([, text]) => text);
-      return { message: `新密码不符合密码策略：${hints.length > 0 ? hints.join('、') : detail}`, restart: false };
-    }
+    case 'InvalidPasswordException':
+      return { message: describeInvalidPassword(detail), restart: false };
     case 'PasswordHistoryPolicyViolationException':
       return { message: '新密码不能与最近使用过的密码相同', restart: false };
     case 'SignInException':
