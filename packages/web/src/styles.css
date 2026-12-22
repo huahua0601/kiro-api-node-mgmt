@@ -177,6 +177,41 @@ body {
   display: block;
 }
 
+/* ───────── 概览：需要关注 ───────── */
+
+.issue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.issue-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 16px;
+}
+
+.issue-item + .issue-item {
+  border-top: 1px solid rgba(5, 5, 5, 0.06);
+}
+
+.issue-icon {
+  margin-top: 4px;
+  font-size: 16px;
+}
+
+.issue-body {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.issue-action {
+  flex: none;
+  white-space: nowrap;
+}
+
 /* ───────── 账号用量 ───────── */
 
 .model-choices {

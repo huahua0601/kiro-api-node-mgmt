@@ -354,7 +354,7 @@ function SettingsForm({ settings }: { settings: SettingsView }) {
         <Form.Item
           name="alertEmail"
           label="接收告警的邮箱"
-          extra="节点离线等告警会发送到该邮箱；留空表示不发送。保存后 AWS 会向该邮箱发送一封订阅确认邮件，需要点击其中的链接确认后才会开始收到告警。"
+          extra="节点失联、出口没有可用节点、账号变为不健康、额度快用完、模型没有账号可处理、节点代理持续报错、磁盘空间不足时发送到该邮箱；留空表示不发送（告警仍会记在事件里，并显示在概览页）。保存后 AWS 会向该邮箱发送一封订阅确认邮件，需要点击其中的链接确认后才会开始收到告警。"
           rules={[{ type: 'email', message: '邮箱格式不正确' }]}
           style={{ marginBottom: 0, maxWidth: 480 }}
         >

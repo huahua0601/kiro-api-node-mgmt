@@ -209,7 +209,7 @@ export interface NodeRecord {
   usageRequestedAt?: string;
   usageFetchedAt?: string;
   commands?: NodeCommand[];
-  /** 已发出的告警（值为发出时间），条件解除后清除 */
+  /** 已发出的失联告警（值为发出时间），节点恢复心跳后清除；其他告警的状态见 lib/issues */
   alerts?: { offline?: string };
 }
 
@@ -651,6 +651,28 @@ export interface EventRecord {
   actor?: string;
 }
 
+/**
+ * 需要管理员关注的问题：
+ * node-offline 节点失联；account-unhealthy 账号不健康；quota 账号额度快用完或已用完；
+ * model-gap 节点上有模型没有健康的账号可以处理；agent-errors 节点代理持续报错；disk 节点磁盘空间不足
+ */
+export type IssueKind = 'node-offline' | 'account-unhealthy' | 'quota' | 'model-gap' | 'agent-errors' | 'disk';
+
+export interface Issue {
+  /** 同一个问题在持续期间保持不变 */
+  key: string;
+  kind: IssueKind;
+  level: 'warn' | 'error';
+  /** 一句话概括 */
+  title: string;
+  /** 具体情况与影响 */
+  message: string;
+  nodeId?: string;
+  accountId?: string;
+  /** 问题开始的时间；不知道确切时间时为空 */
+  since?: string;
+}
+
 export interface Overview {
   entryUrl: string;
   region: string;
@@ -668,6 +690,8 @@ export interface Overview {
   rollout?: Rollout | null;
   /** 待生效的 API Key 切换时间 */
   apiKeySwitchAt?: string;
+  /** 当前存在的问题，严重的在前 */
+  issues: Issue[];
   recentEvents: EventRecord[];
 }
 

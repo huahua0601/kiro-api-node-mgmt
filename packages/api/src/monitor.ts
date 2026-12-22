@@ -15,13 +15,14 @@ import {
   updateNode,
 } from './lib/db';
 import { describeInstances } from './lib/ec2';
+import { checkIssueAlerts } from './lib/issues';
 import { deregisterTarget, describeTargets } from './lib/lb';
 import { advanceNode, advanceRollout } from './lib/ops';
 
 /**
  * 每分钟运行一次的巡检：
  * 同步 EC2 实例状态、推进节点操作与滚动升级、纠正统一出口成员的漂移、
- * 自动分配未分配的账号、发出节点失联等告警。
+ * 自动分配未分配的账号、发出节点失联、额度、磁盘等告警。
  * 有操作在进行时，在本次调用内每隔几秒继续推进，缩短等待。
  */
 
@@ -112,6 +113,13 @@ async function tick(): Promise<void> {
 
   // 6. 告警
   await checkAlerts(now).catch((error) => console.error('alert check failed', error));
+  await checkIssues(now).catch((error) => console.error('issue check failed', error));
+}
+
+/** 额度、模型缺口、代理报错、磁盘空间这几类问题的告警（用巡检结束时的最新状态判断） */
+async function checkIssues(now: number): Promise<void> {
+  const [nodes, accounts] = await Promise.all([listNodes(), listAccounts()]);
+  await checkIssueAlerts(nodes, accounts, now);
 }
 
 /** 实例已不存在（被终止或被外部删除）：回收账号并删除节点记录 */

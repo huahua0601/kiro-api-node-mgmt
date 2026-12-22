@@ -51,6 +51,7 @@ import { env } from './lib/env';
 import { badRequest, conflict, notFound, parseBody, Router } from './lib/http';
 import { assertArchSupported, listImages, removeImage, resolveImage } from './lib/images';
 import { imageDeleteBlocker } from './lib/imageUsage';
+import { currentIssues } from './lib/issues';
 import { setDeregistrationDelay } from './lib/lb';
 import { readContainerLogs } from './lib/logs';
 import { BASE_APP_CONFIG, buildAppConfig, effectiveLogLevel, PROTECTED_CONFIG_KEYS } from './lib/nodeConfig';
@@ -155,6 +156,7 @@ router.add('GET', '/overview', async (): Promise<Overview> => {
     listEvents({ limit: 12 }),
   ]);
   const now = Date.now();
+  const issues = await currentIssues(nodes, accounts, now);
   const statuses = nodes.map((node) => nodeStatusOf(node, now));
   const health = accounts.map((account) => accountHealthOf(account));
   const count = (value: string) => health.filter((item) => item === value).length;
@@ -180,6 +182,7 @@ router.add('GET', '/overview', async (): Promise<Overview> => {
     defaultImage: settings.defaultImage,
     rollout: rollout && (rollout.status === 'running' || rollout.status === 'paused') ? rollout : null,
     apiKeySwitchAt: settings.nextApiKeyAt,
+    issues,
     recentEvents: events,
   };
 });

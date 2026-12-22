@@ -5,6 +5,7 @@ import {
   MAX_BLOCKED_MODELS,
   type AccountHealth,
   type AccountRecord,
+  type AccountUsage,
   type LogLevel,
   type NodeRecord,
   type NodeStatus,
@@ -78,6 +79,18 @@ export function accountHealthOf(account: AccountRecord): AccountHealth {
   }
   if (!account.enabled || status.isDisabled) return 'disabled';
   return status.isHealthy === false ? 'unhealthy' : 'healthy';
+}
+
+/** 用量达到额度的这个百分比时提醒额度快用完了 */
+export const QUOTA_WARN_PERCENT = 90;
+
+/** 用量占额度的百分比：优先按 used / limit 计算，否则用接口给的 percent */
+export function usagePercent(usage: AccountUsage | undefined): number | undefined {
+  if (!usage) return undefined;
+  if (usage.used !== undefined && usage.limit !== undefined && usage.limit > 0) {
+    return (usage.used / usage.limit) * 100;
+  }
+  return usage.percent;
 }
 
 /** 生成用于展示的短 ID（小写字母与数字） */

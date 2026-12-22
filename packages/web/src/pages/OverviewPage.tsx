@@ -6,6 +6,7 @@ import { useAccounts, useNodes, useOverview, useSettings } from '../api/hooks';
 import { ApiKeySwitchAlert } from '../components/ApiKeySwitchAlert';
 import { CodeBlock, CopyableText, PageHeader, QueryError, SecretText } from '../components/common';
 import { EventsTable } from '../components/EventsTable';
+import { IssuesCard } from '../components/IssuesCard';
 import { RolloutStatusTag } from '../components/tags';
 import { useConfig } from '../config';
 
@@ -199,6 +200,9 @@ export function OverviewPage() {
           需要取消这次轮换时，请到 <Link to="/settings">设置</Link> 页面操作。
         </ApiKeySwitchAlert>
       ) : null}
+
+      {/* 控制面升级过程中旧版本的响应里还没有 issues */}
+      <IssuesCard issues={data?.issues ?? []} />
 
       {data ? <StatCards overview={data} /> : overview.isPending ? <Skeleton active paragraph={{ rows: 6 }} /> : null}
 

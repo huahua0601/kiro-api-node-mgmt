@@ -1,5 +1,5 @@
 import { LoadingOutlined, WarningOutlined } from '@ant-design/icons';
-import { probeSummary, type AccountUsage, type AccountView } from '@kiro-mgmt/shared';
+import { QUOTA_WARN_PERCENT, probeSummary, usagePercent, type AccountUsage, type AccountView } from '@kiro-mgmt/shared';
 import { Popover, Progress, Space, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
 import { Link } from 'react-router-dom';
 import { EMPTY, clampPercent, formatNumber, formatTime, fromNow, isPast } from '../lib/format';
@@ -7,17 +7,8 @@ import { authMethodText } from '../lib/labels';
 import { TimeAgo } from './common';
 import { HealthTag } from './tags';
 
-/** 用量百分比：优先按 used / limit 计算，否则用接口给的 percent */
-export function usagePercent(usage: AccountUsage | undefined): number | undefined {
-  if (!usage) return undefined;
-  if (usage.used !== undefined && usage.limit !== undefined && usage.limit > 0) {
-    return (usage.used / usage.limit) * 100;
-  }
-  return usage.percent;
-}
-
 function barColor(percent: number): string | undefined {
-  if (percent >= 90) return '#ff4d4f';
+  if (percent >= QUOTA_WARN_PERCENT) return '#ff4d4f';
   if (percent >= 70) return '#faad14';
   return undefined;
 }
