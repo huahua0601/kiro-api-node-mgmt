@@ -177,6 +177,50 @@ describe('handleSync', () => {
     expect(third.accounts[0]).toMatchObject({ accountId: 'a1', credVersion: 2, credential: finalCredential });
   });
 
+  it('keeps the Kiro profile a node selected through a token refresh report and a move to another node', async () => {
+    // AIClient2API 把自动选中的 profile 写回凭据文件：profileArn、来源标记、API 区域和 Identity Center 区域
+    const profile = {
+      profileArn: 'arn:aws:codewhisperer:eu-central-1:123456789012:profile/ABCDEFGHIJKL',
+      profileArnSource: 'discovered',
+      region: 'eu-central-1',
+      idcRegion: 'us-east-1',
+    };
+    const base = { clientId: 'client', clientSecret: 'secret', authMethod: 'IdC', startUrl: 'https://example.awsapps.com/start' };
+    world.addAccount({ accountId: 'a1', nodeId: 'i-1', authMethod: 'IdC' }, { ...base, accessToken: 'a0', refreshToken: 'r0', region: 'us-east-1', idcRegion: 'us-east-1' });
+
+    // 节点上报带 profile 的凭据：整份保存，不丢字段
+    const discovered = { ...base, accessToken: 'a0', refreshToken: 'r0', ...profile };
+    await handleSync(
+      'i-1',
+      request([report('a1', 1, credentialHash(discovered))], {
+        credentialUpdates: [{ accountId: 'a1', credVersion: 1, credHash: credentialHash(discovered), credential: discovered }],
+      }),
+    );
+    expect(world.credentials.get('a1')!.credential).toEqual(discovered);
+
+    // 令牌刷新后再次上报
+    const refreshed = { ...discovered, accessToken: 'a1', refreshToken: 'r1', expiresAt: '2030-01-01T00:00:00.000Z' };
+    await handleSync(
+      'i-1',
+      request([report('a1', 1, credentialHash(refreshed))], {
+        credentialUpdates: [{ accountId: 'a1', credVersion: 1, credHash: credentialHash(refreshed), credential: refreshed }],
+      }),
+    );
+    expect(world.credentials.get('a1')!.credential).toMatchObject(profile);
+
+    // 迁移到另一个节点：下发的凭据里仍然带着选中的 profile 和两个区域
+    const nodesById = new Map([...world.nodes.values()].map((node) => [node.nodeId, node]));
+    await moveAccount(world.accounts.get('a1')!, 'i-2', false, 'tester', nodesById);
+    await handleSync(
+      'i-1',
+      request([], {
+        released: [{ accountId: 'a1', credVersion: 1, credHash: credentialHash(refreshed), credential: refreshed }],
+      }),
+    );
+    const delivered = await handleSync('i-2', request());
+    expect(delivered.accounts[0]!.credential).toEqual(refreshed);
+  });
+
   it('after a forced takeover, the old node is told to drop the account and its copy is ignored', async () => {
     const account = world.addAccount({ accountId: 'a1', nodeId: 'i-1' });
     const original = world.credentials.get('a1')!.credential;
