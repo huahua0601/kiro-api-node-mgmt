@@ -1,5 +1,5 @@
-import { WarningOutlined } from '@ant-design/icons';
-import type { AccountUsage, AccountView } from '@kiro-mgmt/shared';
+import { LoadingOutlined, WarningOutlined } from '@ant-design/icons';
+import { probeSummary, type AccountUsage, type AccountView } from '@kiro-mgmt/shared';
 import { Popover, Progress, Space, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
 import { Link } from 'react-router-dom';
 import { EMPTY, clampPercent, formatNumber, formatTime, fromNow, isPast } from '../lib/format';
@@ -22,7 +22,7 @@ function barColor(percent: number): string | undefined {
   return undefined;
 }
 
-function UsageDetails({ usage }: { usage: AccountUsage }) {
+export function UsageDetails({ usage }: { usage: AccountUsage }) {
   const percent = usagePercent(usage);
   return (
     <div className="usage-details">
@@ -105,25 +105,65 @@ export function TokenExpiryCell({ value }: { value: string | undefined }) {
   );
 }
 
-/** 账号可以处理的模型：没有禁用任何模型时显示“全部”，否则显示禁用了几个 */
+/**
+ * 账号可以处理的模型：没有禁用任何模型时显示“全部”，否则显示禁用了几个。
+ * 模型检测发现有模型不可用、但还没有禁用时另外提示。
+ */
 export function AccountModelsCell({ account }: { account: AccountView }) {
   const blocked = account.blockedModels ?? [];
-  if (blocked.length === 0) return <Typography.Text type="secondary">全部</Typography.Text>;
+  const summary = probeSummary(account);
+  const failing = summary?.failedAllowed ?? [];
   return (
-    <Tooltip
-      title={
-        <>
-          <div>不让这个账号处理：</div>
-          {blocked.map((model) => (
-            <div key={model} className="mono">
-              {model}
-            </div>
-          ))}
-        </>
-      }
-    >
-      <Tag color="warning">禁用 {blocked.length} 个</Tag>
-    </Tooltip>
+    <Space size={4} wrap>
+      {blocked.length === 0 ? (
+        <Typography.Text type="secondary">全部</Typography.Text>
+      ) : (
+        <Tooltip
+          title={
+            <>
+              <div>不让这个账号处理：</div>
+              {blocked.map((model) => (
+                <div key={model} className="mono">
+                  {model}
+                </div>
+              ))}
+            </>
+          }
+        >
+          <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+            禁用 {blocked.length} 个
+          </Tag>
+        </Tooltip>
+      )}
+      {failing.length > 0 ? (
+        <Tooltip
+          title={
+            <>
+              <div>
+                {summary?.allFailed
+                  ? '检测时所有模型都不可用，多半是账号本身的问题（凭据、额度）：'
+                  : '检测发现这些模型不可用，但还没有禁用：'}
+              </div>
+              {failing.map((model) => (
+                <div key={model} className="mono">
+                  {model}
+                </div>
+              ))}
+              <div>检测于 {formatTime(account.modelProbe?.finishedAt)}</div>
+            </>
+          }
+        >
+          <Tag color="error" style={{ marginInlineEnd: 0 }}>
+            {failing.length} 个不可用
+          </Tag>
+        </Tooltip>
+      ) : null}
+      {account.probing ? (
+        <Tooltip title="正在检测模型">
+          <LoadingOutlined aria-label="正在检测模型" />
+        </Tooltip>
+      ) : null}
+    </Space>
   );
 }
 
@@ -160,8 +200,15 @@ const byText = (a: string | undefined, b: string | undefined) => (a ?? '').local
 const byTime = (a: string | null | undefined, b: string | null | undefined) =>
   (a ? Date.parse(a) : 0) - (b ? Date.parse(b) : 0);
 
+interface AccountColumnOptions {
+  showNode: boolean;
+  /** 点击账号名称时打开账号详情；不传则跳转到账号页并打开详情 */
+  onOpen?: (account: AccountView) => void;
+}
+
 /** 账号表格的数据列（不含操作列），账号页与节点详情页共用 */
-export function accountColumns(options: { showNode: boolean }): TableColumnsType<AccountView> {
+export function accountColumns(options: AccountColumnOptions): TableColumnsType<AccountView> {
+  const { onOpen } = options;
   const columns: TableColumnsType<AccountView> = [
     {
       title: '名称',
@@ -169,9 +216,15 @@ export function accountColumns(options: { showNode: boolean }): TableColumnsType
       sorter: (a, b) => byText(a.name, b.name),
       render: (_value, account) => (
         <div>
-          <Typography.Text strong title={`账号 ID：${account.accountId}`}>
-            {account.name}
-          </Typography.Text>
+          {onOpen ? (
+            <Typography.Link strong title="查看账号详情" onClick={() => onOpen(account)}>
+              {account.name}
+            </Typography.Link>
+          ) : (
+            <Link to={`/accounts?account=${encodeURIComponent(account.accountId)}`} title="查看账号详情">
+              <strong>{account.name}</strong>
+            </Link>
+          )}
           {account.note ? (
             <div>
               <Typography.Text type="secondary" ellipsis style={{ fontSize: 12, maxWidth: 220 }} title={account.note}>

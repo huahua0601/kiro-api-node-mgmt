@@ -158,11 +158,13 @@ export interface NodeOpResult {
   message?: string;
 }
 
-export type NodeCommandType = 'health-check' | 'reset-health' | 'restart-container';
+export type NodeCommandType = 'health-check' | 'reset-health' | 'restart-container' | 'probe-models';
 export interface NodeCommand {
   id: string;
   type: NodeCommandType;
   accountId?: string;
+  /** probe-models：要检测的模型名（每个模型只列一个名字，不含重复的别名） */
+  models?: string[];
   createdAt: string;
 }
 
@@ -338,6 +340,34 @@ export interface AccountUsage {
 
 export type AccountSource = 'json' | 'refresh-token' | 'device-login';
 
+/** 一个模型的检测结果：用这个账号向该模型发一次最小请求 */
+export interface ModelProbeResult {
+  /** 模型规范名（不带日期后缀） */
+  model: string;
+  ok: boolean;
+  /** 失败原因 */
+  message?: string;
+  /** 这次请求的耗时 */
+  ms?: number;
+}
+
+/** 账号最近一次模型检测 */
+export interface AccountModelProbe {
+  /** 最近一次发起检测的时间 */
+  requestedAt: string;
+  requestedBy?: string;
+  /** 还没有返回结果的检测指令；节点返回结果后清除 */
+  pendingId?: string;
+  /** 下面这份结果的完成时间；早于 requestedAt 说明最近一次检测还没有结果 */
+  finishedAt?: string;
+  /** 执行检测的节点 */
+  nodeId?: string;
+  /** 已经有明确结论的模型；检测中断时只包含中断前测完的 */
+  results?: ModelProbeResult[];
+  /** 检测没能完成的原因 */
+  error?: string;
+}
+
 export interface AccountRecord {
   accountId: string;
   name: string;
@@ -353,6 +383,8 @@ export interface AccountRecord {
    * 下发到节点时展开成号池条目的 notSupportedModels（包含各模型带日期后缀的别名）
    */
   blockedModels?: string[];
+  /** 最近一次模型检测及其结果 */
+  modelProbe?: AccountModelProbe;
   state: AccountState;
   /** 当前持有该账号的节点 */
   nodeId?: string;
@@ -383,6 +415,8 @@ export interface AccountView extends AccountRecord {
   health: AccountHealth;
   nodeName?: string;
   targetNodeName?: string;
+  /** 模型检测正在节点上排队或执行 */
+  probing?: boolean;
 }
 
 /** 导入时的分配方式：auto 自动均衡，none 暂不分配，或指定节点 */
@@ -464,7 +498,16 @@ export interface MoveAccountRequest {
 }
 
 export interface AccountsActionRequest {
-  action: 'auto-assign' | 'refresh-usage' | 'health-check' | 'reset-health' | 'enable' | 'disable' | 'delete' | 'move';
+  action:
+    | 'auto-assign'
+    | 'refresh-usage'
+    | 'health-check'
+    | 'reset-health'
+    | 'probe-models'
+    | 'enable'
+    | 'disable'
+    | 'delete'
+    | 'move';
   /** 不填表示全部（auto-assign 表示全部未分配账号） */
   accountIds?: string[];
   /** move 的目标节点；null 表示取消分配 */
@@ -673,6 +716,8 @@ export interface AgentCommandResult {
   id: string;
   ok: boolean;
   message?: string;
+  /** probe-models：各模型的检测结果，model 是指令里给的模型名 */
+  probe?: ModelProbeResult[];
 }
 
 /** POST /agent/sync 请求体：节点上报的当前状态 */

@@ -29,11 +29,16 @@ const stateIs = (state: string, credVersion: number) => ({
 });
 
 export function toAccountView(account: AccountRecord, nodesById: Map<string, NodeRecord>): AccountView {
+  const node = account.nodeId ? nodesById.get(account.nodeId) : undefined;
+  // 检测指令还在节点的待执行列表里才算“检测中”；指令丢了（节点被终止等）就不再显示
+  const pendingId = account.modelProbe?.pendingId;
+  const probing = pendingId !== undefined && (node?.commands ?? []).some((command) => command.id === pendingId);
   return {
     ...account,
     health: accountHealthOf(account),
-    nodeName: account.nodeId ? nodesById.get(account.nodeId)?.name : undefined,
+    nodeName: node?.name,
     targetNodeName: account.targetNodeId ? nodesById.get(account.targetNodeId)?.name : undefined,
+    ...(probing ? { probing } : {}),
   };
 }
 

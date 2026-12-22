@@ -255,3 +255,49 @@ export function modelCoverageGaps(
   }
   return gaps;
 }
+
+// ───────────────────────────── 模型检测 ─────────────────────────────
+
+/** 一次检测最多检测的模型数 */
+export const MAX_PROBE_MODELS = 40;
+/** 一次请求最多检测多少个账号：每个账号要向每个模型各发一次请求，同一节点上逐个执行 */
+export const MAX_PROBE_ACCOUNTS = 20;
+
+/**
+ * 检测时每个模型用哪个名字发请求：同一个模型的各个别名在 Kiro 侧是同一个模型，只测一个。
+ * 清单里有规范名就用规范名，否则用清单里的第一个别名。
+ */
+export function probeTargets(catalog: readonly string[] | undefined): string[] {
+  const listed = new Set(catalog ?? []);
+  return groupModels(catalog)
+    .map((group) => (listed.has(group.name) ? group.name : (group.ids.find((id) => listed.has(id)) ?? group.name)))
+    .slice(0, MAX_PROBE_MODELS);
+}
+
+export interface ModelProbeSummary {
+  /** 检测通过的模型数 */
+  ok: number;
+  /** 检测失败的模型 */
+  failed: string[];
+  /** 检测失败、但账号还没有禁用的模型：请求分到这个账号时会出错 */
+  failedAllowed: string[];
+  /** 账号已禁用、但检测通过的模型：可以考虑恢复 */
+  recovered: string[];
+  /** 全部模型都失败：多半是账号本身的问题（凭据、额度），不是个别模型的问题 */
+  allFailed: boolean;
+}
+
+/** 汇总账号最近一次有结果的模型检测；没有结果时返回 undefined */
+export function probeSummary(account: Pick<AccountRecord, 'blockedModels' | 'modelProbe'>): ModelProbeSummary | undefined {
+  const results = account.modelProbe?.results;
+  if (!results || results.length === 0) return undefined;
+  const blocked = new Set((account.blockedModels ?? []).map(modelBaseName));
+  const failed = results.filter((result) => !result.ok).map((result) => result.model);
+  return {
+    ok: results.length - failed.length,
+    failed,
+    failedAllowed: failed.filter((model) => !blocked.has(model)),
+    recovered: results.filter((result) => result.ok && blocked.has(result.model)).map((result) => result.model),
+    allFailed: failed.length === results.length,
+  };
+}

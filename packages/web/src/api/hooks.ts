@@ -338,6 +338,32 @@ export function useSetAccountModels() {
   });
 }
 
+/**
+ * 让一批账号各自禁用检测出来不可用的模型（每个账号禁用的模型可以不同）。
+ * 接口一次只能给一批账号设置同一组模型，所以按“要禁用的模型相同”分组后逐组提交。
+ */
+export function useBlockFailedModels() {
+  return useApiMutation({
+    fn: async (items: { accountId: string; models: string[] }[]) => {
+      const groups = new Map<string, { accountIds: string[]; block: string[] }>();
+      for (const item of items) {
+        if (item.models.length === 0) continue;
+        const block = [...item.models].sort();
+        const key = block.join('\n');
+        if (!groups.has(key)) groups.set(key, { accountIds: [], block });
+        groups.get(key)!.accountIds.push(item.accountId);
+      }
+      let affected = 0;
+      for (const group of groups.values()) affected += (await api.setAccountModels(group)).affected;
+      return { affected };
+    },
+    success: (data): Notice =>
+      data.affected > 0
+        ? { level: 'success', text: `已为 ${data.affected} 个账号禁用不可用的模型，约 30 秒内在节点上生效` }
+        : { level: 'warning', text: '这些模型已经禁用了' },
+  });
+}
+
 export function useSetDefaultImage() {
   return useApiMutation({
     fn: (image: ImageRef) => api.setDefaultImage(image),

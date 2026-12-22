@@ -6,6 +6,7 @@ import {
   DEFAULT_CHECK_MODEL,
   KIRO_PROVIDER_TYPE,
   managedCredPath,
+  modelBaseName,
   parseManagedCredPath,
   stableStringify,
   type AccountUsage,
@@ -15,6 +16,7 @@ import {
   type AgentUsageReport,
   type ContainerStatus,
   type KiroCredential,
+  type ModelProbeResult,
   type NodeCommand,
   type NodeSystemInfo,
   type SyncDesiredContainer,
@@ -61,6 +63,14 @@ export interface AgentConfig {
 const PBKDF2 = { iterations: 310_000, keylen: 64, digest: 'sha512' } as const;
 const USAGE_INTERVAL_MS = 30 * 60_000;
 const MAX_ERRORS = 10;
+/**
+ * AIClient2API 把间隔不超过 10 秒的连续错误累计起来，累计到上限就把账号标为不健康。
+ * 模型检测里连续失败的请求也会被累计，所以收尾的健康检查要等这个窗口过去再做
+ */
+const ERROR_WINDOW_MS = 10_500;
+
+/** 模型检测开始前账号在号池里的健康状态 */
+type HealthSnapshot = Pick<PoolEntry, 'isHealthy' | 'errorCount' | 'lastErrorTime' | 'lastErrorMessage'>;
 
 export class NodeAgent {
   private state!: AgentState;
@@ -74,6 +84,17 @@ export class NodeAgent {
   private readonly pulls = new Map<string, Promise<void>>();
   private readonly pullFailures = new Map<string, { count: number; message: string; retryAt: number }>();
   private commandQueue: Promise<void> = Promise.resolve();
+  /** 模型检测耗时较长，单独排队，不挡住健康检查等其他指令 */
+  private probeQueue: Promise<void> = Promise.resolve();
+  /** 同一个账号的指令逐个执行：模型检测期间会临时改动账号的检查模型 */
+  private readonly accountLocks = new Map<string, Promise<void>>();
+  /**
+   * 正在检测模型的账号及其检测前的健康状态。检测是借健康检查做的，期间号池里的健康状态会短暂变化，
+   * 上报时用检测前的状态，免得控制面误报“账号变为不健康”
+   */
+  private readonly probing = new Map<string, HealthSnapshot>();
+  /** 控制面给各账号指定的健康检查模型 */
+  private checkModels = new Map<string, string>();
   private readonly runningCommands = new Set<string>();
   private commandResults: AgentCommandResult[] = [];
   private pendingUsage?: { reports: AgentUsageReport[]; fetchedAt: string };
@@ -204,17 +225,18 @@ export class NodeAgent {
       const credential = await this.readCredential(accountId);
       const credVersion = this.state.accounts[accountId]?.credVersion ?? 0;
       const credHash = credential ? credentialHash(credential) : '';
+      const health: HealthSnapshot | undefined = (entry && this.probing.get(accountId)) ?? entry;
       accounts.push({
         accountId,
         credVersion,
         credHash,
         inPool: entry !== undefined,
         uuid: entry?.uuid,
-        isHealthy: entry?.isHealthy,
+        isHealthy: health?.isHealthy,
         isDisabled: entry?.isDisabled,
-        errorCount: entry?.errorCount,
-        lastErrorTime: entry?.lastErrorTime ?? null,
-        lastErrorMessage: entry?.lastErrorMessage ?? null,
+        errorCount: health?.errorCount,
+        lastErrorTime: health?.lastErrorTime ?? null,
+        lastErrorMessage: health?.lastErrorMessage ?? null,
         lastUsed: entry?.lastUsed ?? null,
         usageCount: entry?.usageCount,
         needsRefresh: entry?.needsRefresh,
@@ -278,10 +300,14 @@ export class NodeAgent {
   // ───────────────────────────── 执行期望状态 ─────────────────────────────
 
   private async apply(response: SyncResponse): Promise<void> {
-    if (response.agent && response.agent.version !== AGENT_VERSION && this.config.selfUpdate) {
+    // 模型检测期间账号的检查模型是临时改过的：等检测结束再更新，免得中途退出
+    if (response.agent && response.agent.version !== AGENT_VERSION && this.config.selfUpdate && this.probing.size === 0) {
       await this.selfUpdate(response.agent);
       return;
     }
+    this.checkModels = new Map(
+      response.accounts.flatMap((account) => (account.checkModel ? [[account.accountId, account.checkModel] as const] : [])),
+    );
     this.central = new Map(
       response.accounts.map((account) => [account.accountId, { credVersion: account.credVersion, credHash: account.credHash }]),
     );
@@ -544,7 +570,8 @@ export class NodeAgent {
         if (account.blockedModels && !sameModels(entry.notSupportedModels, account.blockedModels)) {
           changes.notSupportedModels = account.blockedModels;
         }
-        if (account.checkModel && entry.checkModelName !== account.checkModel) {
+        // 正在检测模型的账号：检查模型是临时改的，检测结束时会换回来
+        if (account.checkModel && entry.checkModelName !== account.checkModel && !this.probing.has(account.accountId)) {
           changes.checkModelName = account.checkModel;
         }
         if (Object.keys(changes).length > 0) {
@@ -567,7 +594,97 @@ export class NodeAgent {
     for (const command of commands) {
       if (this.state.executedCommands.includes(command.id) || this.runningCommands.has(command.id)) continue;
       this.runningCommands.add(command.id);
-      this.commandQueue = this.commandQueue.then(() => this.runCommand(command));
+      if (command.type === 'probe-models') {
+        this.probeQueue = this.probeQueue.then(() => this.runCommand(command));
+      } else {
+        this.commandQueue = this.commandQueue.then(() => this.runCommand(command));
+      }
+    }
+  }
+
+  /** 等同一个账号上的前一条指令结束后再执行 */
+  private withAccount<T>(accountId: string | undefined, task: () => Promise<T>): Promise<T> {
+    if (!accountId) return task();
+    const run = (this.accountLocks.get(accountId) ?? Promise.resolve()).then(task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.accountLocks.set(accountId, settled);
+    void settled.then(() => {
+      if (this.accountLocks.get(accountId) === settled) this.accountLocks.delete(accountId);
+    });
+    return run;
+  }
+
+  /**
+   * 检测账号能否调用各个模型。AIClient2API 没有“指定账号 + 指定模型”的检测接口，这里借用单账号健康检查：
+   * 把账号的检查模型临时换成要测的模型，做一次健康检查（向该模型发一条最小请求），看结果。
+   * 平时用的检查模型放在最后测：那一次同时就是一次正常的健康检查，
+   * 前面的检测在号池里留下的错误记录由它清掉，账号的健康状态以它为准。
+   */
+  private async probeModels(
+    accountId: string | undefined,
+    models: string[],
+  ): Promise<{ results: ModelProbeResult[]; error?: string }> {
+    const entry = await this.findEntry(accountId);
+    if (models.length === 0) throw new Error('没有要检测的模型');
+    const { uuid } = entry;
+    const wasHealthy = entry.isHealthy !== false;
+    const checkModel = this.checkModels.get(accountId!) ?? entry.checkModelName ?? DEFAULT_CHECK_MODEL;
+    this.probing.set(accountId!, {
+      isHealthy: entry.isHealthy,
+      errorCount: entry.errorCount,
+      lastErrorTime: entry.lastErrorTime,
+      lastErrorMessage: entry.lastErrorMessage,
+    });
+
+    let lastFailureAt = 0;
+    const probeOne = async (model: string): Promise<ModelProbeResult> => {
+      let failure: ModelProbeResult | undefined;
+      let mismatches = 0;
+      for (;;) {
+        // 同时把健康标记改回检测前的样子：上一次请求的结果可能把账号标成了不健康（或健康）
+        await this.app.updateProvider(uuid, { checkModelName: model, isHealthy: wasHealthy });
+        const started = Date.now();
+        const check = await this.app.healthCheck(uuid);
+        const ms = Date.now() - started;
+        if (check.modelName !== model) {
+          // 这期间检查模型被别处改动过（例如有人在原生管理界面里操作）：再试一次
+          if (++mismatches >= 2) throw new Error(`检查用的模型被改成了 ${check.modelName ?? '未知'}`);
+          continue;
+        }
+        if (check.healthy) return { model, ok: true, ms };
+        lastFailureAt = Date.now();
+        // 上游偶尔会返回空响应之类的一次性错误：连续两次都失败才算不可用
+        if (failure) return failure;
+        failure = { model, ok: false, message: (check.message ?? '未知原因').slice(0, 300), ms };
+      }
+    };
+
+    const results: ModelProbeResult[] = [];
+    let restored = false;
+    try {
+      const others = models.filter((model) => modelBaseName(model) !== modelBaseName(checkModel));
+      for (const model of others) results.push(await probeOne(model));
+      // 前面失败的检测不该算进账号的错误累计里：等累计窗口过去，收尾这次检查的结果才和平时做一次健康检查一样
+      const wait = lastFailureAt + ERROR_WINDOW_MS - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      const last = await probeOne(checkModel);
+      restored = true;
+      if (others.length < models.length) results.push(last);
+      const failed = results.filter((item) => !item.ok).map((item) => item.model);
+      console.log(
+        `[agent] probed ${results.length} models for account ${accountId}: ${failed.length > 0 ? `failed ${failed.join(', ')}` : 'all ok'}`,
+      );
+      return { results };
+    } catch (error) {
+      return { results, error: (error as Error).message.slice(0, 300) };
+    } finally {
+      if (!restored) {
+        await this.app.updateProvider(uuid, { checkModelName: checkModel, isHealthy: wasHealthy }).catch(() => undefined);
+      }
+      this.probing.delete(accountId!);
     }
   }
 
@@ -586,20 +703,31 @@ export class NodeAgent {
     try {
       switch (command.type) {
         case 'health-check': {
-          const entry = await this.findEntry(command.accountId);
-          const check = await this.app.healthCheck(entry.uuid);
+          const check = await this.withAccount(command.accountId, async () => {
+            const entry = await this.findEntry(command.accountId);
+            return this.app.healthCheck(entry.uuid);
+          });
           result = { id: command.id, ok: check.healthy, message: check.healthy ? '健康' : `不健康：${check.message ?? '未知原因'}` };
           break;
         }
         case 'reset-health': {
-          const entry = await this.findEntry(command.accountId);
-          await this.app.updateProvider(entry.uuid, {
-            isHealthy: true,
-            needsRefresh: false,
-            refreshCount: 0,
-            lastErrorMessage: null,
+          await this.withAccount(command.accountId, async () => {
+            const entry = await this.findEntry(command.accountId);
+            await this.app.updateProvider(entry.uuid, {
+              isHealthy: true,
+              needsRefresh: false,
+              refreshCount: 0,
+              lastErrorMessage: null,
+            });
           });
           result = { id: command.id, ok: true, message: '已重置为健康并重新加载凭据' };
+          break;
+        }
+        case 'probe-models': {
+          const outcome = await this.withAccount(command.accountId, () =>
+            this.probeModels(command.accountId, command.models ?? []),
+          );
+          result = { id: command.id, ok: outcome.error === undefined, message: outcome.error, probe: outcome.results };
           break;
         }
         case 'restart-container': {

@@ -2,13 +2,19 @@ import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   DEFAULT_SYNC_INTERVAL_SECONDS,
+  MAX_PROBE_MODELS,
   expandBlockedModels,
+  modelBaseName,
   pickCheckModel,
+  type AccountModelProbe,
   type AccountNodeStatus,
   type AccountRecord,
   type AgentAccountReport,
+  type AgentCommandResult,
   type ContainerStatus,
   type KiroCredential,
+  type ModelProbeResult,
+  type NodeCommand,
   type NodeRecord,
   type SyncDesiredAccount,
   type SyncRequest,
@@ -18,6 +24,7 @@ import { completeRelease } from './accounts';
 import { raiseAlert } from './alerts';
 import {
   addEvent,
+  getAccount,
   getCredentials,
   getNode,
   getSettings,
@@ -49,6 +56,58 @@ function reportedModels(container: ContainerStatus | undefined): string[] | unde
   return container.models
     .filter((model): model is string => typeof model === 'string' && model.length > 0 && model.length <= 100)
     .slice(0, MAX_REPORTED_MODELS);
+}
+
+/** 节点回传的模型检测结果：模型名转成规范名，同一个模型只留第一条 */
+function probeResults(input: unknown): ModelProbeResult[] {
+  const results = new Map<string, ModelProbeResult>();
+  for (const item of Array.isArray(input) ? input : []) {
+    if (item === null || typeof item !== 'object') continue;
+    const { model, ok, message, ms } = item as Partial<ModelProbeResult>;
+    if (typeof model !== 'string' || model.length === 0 || model.length > 100) continue;
+    const name = modelBaseName(model);
+    if (results.has(name) || results.size >= MAX_PROBE_MODELS) continue;
+    results.set(name, {
+      model: name,
+      ok: ok === true,
+      ...(ok !== true ? { message: String(message ?? '未知原因').slice(0, 300) } : {}),
+      ...(typeof ms === 'number' && Number.isFinite(ms) ? { ms: Math.round(ms) } : {}),
+    });
+  }
+  return [...results.values()];
+}
+
+/** 把一次模型检测的结果记到账号上，返回写进事件的一句话 */
+async function recordProbe(
+  account: AccountRecord,
+  command: NodeCommand,
+  result: AgentCommandResult,
+  nodeId: string,
+  nowIso: string,
+): Promise<{ message: string; clean: boolean }> {
+  const results = probeResults(result.probe);
+  const error = result.ok ? undefined : String(result.message ?? '检测没有完成').slice(0, 300);
+  const previous = account.modelProbe;
+  // 这条指令之后又发起过新的检测：新检测的“检测中”标记保留
+  const newer = previous?.pendingId !== undefined && previous.pendingId !== command.id ? previous.pendingId : undefined;
+  const modelProbe: AccountModelProbe = {
+    requestedAt: previous?.requestedAt ?? command.createdAt,
+    ...(previous?.requestedBy ? { requestedBy: previous.requestedBy } : {}),
+    ...(newer ? { pendingId: newer } : {}),
+    finishedAt: nowIso,
+    nodeId,
+    results,
+    ...(error ? { error } : {}),
+  };
+  if (await updateAccount(account.accountId, { modelProbe })) account.modelProbe = modelProbe;
+
+  const failed = results.filter((item) => !item.ok).map((item) => item.model);
+  const parts = [
+    results.length > 0 ? `${results.length} 个模型中 ${results.length - failed.length} 个可用` : '',
+    failed.length > 0 ? `不可用：${failed.join('、')}` : '',
+    error ? `检测没有完成：${error}` : '',
+  ].filter(Boolean);
+  return { message: parts.join('，') || '没有结果', clean: !error && failed.length === 0 };
 }
 
 function isCredential(value: unknown): value is KiroCredential {
@@ -192,12 +251,18 @@ export async function handleSync(nodeId: string, request: SyncRequest): Promise<
     for (const result of results) {
       const command = commands.find((item) => item.id === result.id);
       if (!command) continue;
-      const account = command.accountId ? heldById.get(command.accountId) : undefined;
+      // 检测期间账号可能已经迁走：结果仍然是这个账号的，照样记录
+      const account = command.accountId
+        ? (heldById.get(command.accountId) ??
+          (command.type === 'probe-models' ? await getAccount(command.accountId) : undefined))
+        : undefined;
+      const probe =
+        command.type === 'probe-models' && account ? await recordProbe(account, command, result, nodeId, nowIso) : undefined;
       await addEvent({
-        level: result.ok ? 'info' : 'warn',
+        level: (probe ? probe.clean : result.ok) ? 'info' : 'warn',
         type: `node.command.${command.type}`,
         message: `节点 ${existing.name} 执行${commandLabel(command.type)}${account ? `（账号 ${account.name}）` : ''}：${
-          result.message ?? (result.ok ? '成功' : '失败')
+          probe?.message ?? result.message ?? (result.ok ? '成功' : '失败')
         }`,
         nodeId,
         accountId: command.accountId,
@@ -347,6 +412,8 @@ function commandLabel(type: string): string {
       return '重置健康状态';
     case 'restart-container':
       return '重启容器';
+    case 'probe-models':
+      return '模型检测';
     default:
       return type;
   }

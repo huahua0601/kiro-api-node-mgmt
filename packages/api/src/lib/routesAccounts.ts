@@ -1,7 +1,9 @@
 import {
+  MAX_PROBE_ACCOUNTS,
   checkBlockedModels,
   groupModels,
   isHeartbeatFresh,
+  probeTargets,
   randomId,
   type AccountRecord,
   type AccountsActionRequest,
@@ -209,6 +211,86 @@ async function queueCommands(
     if (additions.length > 0 && (await updateNode(nodeId, { commands }))) queued += additions.length;
   }
   return queued;
+}
+
+/**
+ * 让账号所在的节点检测各个模型能否调用：用这个账号向每个模型发一次最小请求。
+ * 结果由节点在之后的同步中回传，记录在账号的 modelProbe 里。
+ */
+export async function probeAccountModels(
+  accounts: AccountRecord[],
+  nodesById: Map<string, NodeRecord>,
+  actor: string,
+): Promise<{ affected: number; message: string }> {
+  if (accounts.length === 0) throw notFound('账号不存在');
+  if (accounts.length > MAX_PROBE_ACCOUNTS) throw badRequest(`一次最多检测 ${MAX_PROBE_ACCOUNTS} 个账号`);
+
+  const skipped = { offline: 0, noModels: 0, running: 0 };
+  const byNode = new Map<string, AccountRecord[]>();
+  for (const account of accounts) {
+    const node = account.state === 'assigned' && account.nodeId ? nodesById.get(account.nodeId) : undefined;
+    if (!node || !isHeartbeatFresh(node.lastSeenAt)) {
+      skipped.offline++;
+    } else if (probeTargets(node.container?.models).length === 0) {
+      skipped.noModels++;
+    } else {
+      if (!byNode.has(node.nodeId)) byNode.set(node.nodeId, []);
+      byNode.get(node.nodeId)!.push(account);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const started: AccountRecord[] = [];
+  for (const [nodeId, items] of byNode) {
+    const node = nodesById.get(nodeId)!;
+    const pending = node.commands ?? [];
+    const models = probeTargets(node.container?.models);
+    const additions: { account: AccountRecord; command: NodeCommand }[] = [];
+    for (const account of items) {
+      if (pending.some((command) => command.type === 'probe-models' && command.accountId === account.accountId)) {
+        skipped.running++;
+      } else {
+        additions.push({
+          account,
+          command: { id: randomId(12), type: 'probe-models', accountId: account.accountId, models, createdAt: now },
+        });
+      }
+    }
+    if (additions.length === 0) continue;
+    const commands = [...pending, ...additions.map((item) => item.command)].slice(-MAX_PENDING_COMMANDS);
+    if (!(await updateNode(nodeId, { commands }))) continue;
+    node.commands = commands;
+    for (const { account, command } of additions) {
+      // 上一次的结果留着，新结果回来之前界面上还能看到
+      const modelProbe = { ...account.modelProbe, requestedAt: now, requestedBy: actor, pendingId: command.id };
+      if (await updateAccount(account.accountId, { modelProbe })) {
+        account.modelProbe = modelProbe;
+        started.push(account);
+      }
+    }
+  }
+
+  if (started.length > 0) {
+    await addEvent({
+      type: 'account.models-probe',
+      message:
+        started.length === 1
+          ? `对账号 ${started[0]!.name} 发起了模型检测`
+          : `对 ${started.length} 个账号发起了模型检测：${started.map((account) => account.name).join('、')}`.slice(0, 500),
+      actor,
+      ...(started.length === 1 ? { accountId: started[0]!.accountId, nodeId: started[0]!.nodeId } : {}),
+    });
+  }
+  const notes = [
+    skipped.running > 0 ? `${skipped.running} 个已经在检测中` : '',
+    skipped.offline > 0 ? `${skipped.offline} 个不在在线节点上` : '',
+    skipped.noModels > 0 ? `${skipped.noModels} 个所在节点还没有上报模型清单` : '',
+  ].filter(Boolean);
+  const head =
+    started.length > 0
+      ? `已开始检测 ${started.length} 个账号的模型，每个账号约需 1 分钟`
+      : '没有开始检测';
+  return { affected: started.length, message: notes.length > 0 ? `${head}（${notes.join('，')}）` : head };
 }
 
 /** 调整一批账号禁用的模型，返回实际有变化的账号数 */
@@ -459,6 +541,10 @@ export function registerAccountRoutes(router: Router): void {
           affected,
           message: affected > 0 ? `已下发 ${affected} 条指令，结果约在 1 分钟内更新` : '所选账号都不在在线节点上',
         };
+      }
+      case 'probe-models': {
+        if (!ids) throw badRequest('检测模型必须指定账号');
+        return probeAccountModels(selected, nodesById, actor);
       }
       case 'enable':
       case 'disable': {

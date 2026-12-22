@@ -1,11 +1,27 @@
 import { DownOutlined, ImportOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { modelCoverageGaps, type AccountHealth, type AccountView, type AccountsActionRequest } from '@kiro-mgmt/shared';
-import { Alert, Button, Dropdown, Flex, Input, Select, Space, Table, Typography, type MenuProps, type TableColumnsType } from 'antd';
+import {
+  MAX_PROBE_ACCOUNTS,
+  modelCoverageGaps,
+  probeSummary,
+  type AccountHealth,
+  type AccountView,
+  type AccountsActionRequest,
+} from '@kiro-mgmt/shared';
+import { Alert, Button, Dropdown, Flex, Input, Select, Space, Table, Typography, type TableColumnsType } from 'antd';
 import { useCallback, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useAccounts, useAccountsAction, useDeleteAccount, useNodes, useUpdateAccount } from '../api/hooks';
+import {
+  useAccounts,
+  useAccountsAction,
+  useBlockFailedModels,
+  useDeleteAccount,
+  useNodes,
+  useUpdateAccount,
+} from '../api/hooks';
+import { accountMenuItems, type AccountAction } from '../components/accountActions';
 import { accountColumns } from '../components/accountCells';
-import { AccountModelsForm } from '../components/AccountModelsForm';
+import { AccountDetailDrawer } from '../components/AccountDetailDrawer';
+import { AccountModelsForm, modelCatalog } from '../components/AccountModelsForm';
 import { EditAccountForm, ExportCredentialPanel, MoveAccountsForm, ReplaceCredentialForm } from '../components/AccountDialogs';
 import { PageHeader, QueryError } from '../components/common';
 import { Dialog, useDialog } from '../components/Dialog';
@@ -23,8 +39,6 @@ type AccountDialog =
   | { kind: 'credential'; account: AccountView }
   | { kind: 'export'; account: AccountView };
 
-type RowAction = 'edit' | 'enable' | 'disable' | 'move' | 'models' | 'health-check' | 'reset-health' | 'credential' | 'export' | 'delete';
-
 const DIALOG_TITLE: Record<AccountDialog['kind'], string> = {
   edit: '编辑账号',
   move: '迁移账号',
@@ -35,31 +49,6 @@ const DIALOG_TITLE: Record<AccountDialog['kind'], string> = {
 
 function isHealth(value: string | null): value is AccountHealth {
   return value !== null && value in ACCOUNT_HEALTH;
-}
-
-function rowMenu(account: AccountView): MenuProps['items'] {
-  const assigned = account.nodeId !== undefined;
-  const migrating = account.health === 'migrating';
-  return [
-    { key: 'edit', label: '编辑' },
-    account.enabled ? { key: 'disable', label: '停用' } : { key: 'enable', label: '启用' },
-    // 迁移中的账号也能再次迁移：更改目标，或在原节点失联时强制完成
-    { key: 'move', label: migrating ? '更改迁移' : assigned ? '迁移' : '分配到节点' },
-    { key: 'models', label: '可用模型' },
-    { type: 'divider' },
-    {
-      key: 'health-check',
-      label: '健康检查',
-      disabled: !assigned || migrating,
-      title: !assigned ? '账号分配到节点后才能检查' : migrating ? '迁移完成后才能检查' : undefined,
-    },
-    ...(account.health === 'unhealthy' ? [{ key: 'reset-health', label: '重置健康状态' }] : []),
-    { type: 'divider' },
-    { key: 'credential', label: '更新凭据' },
-    { key: 'export', label: '导出凭据' },
-    { type: 'divider' },
-    { key: 'delete', label: '删除', danger: true },
-  ];
 }
 
 export function AccountsPage() {
@@ -75,14 +64,17 @@ export function AccountsPage() {
   const deleteAccount = useDeleteAccount();
   const bulkAction = useAccountsAction();
   const toolbarAction = useAccountsAction();
+  const blockFailed = useBlockFailedModels();
 
   // 搜索词用本地状态：路由更新是延迟提交的，直接绑定地址栏会打断中文输入法
   const [keyword, setKeyword] = useState(() => params.get('q') ?? '');
   const statusParam = params.get('status');
   const status = isHealth(statusParam) ? statusParam : undefined;
   const nodeFilter = params.get('node') ?? undefined;
+  // 账号详情开着哪个账号记在地址栏里，可以直接把链接发给别人
+  const detailId = params.get('account') ?? undefined;
 
-  const setFilter = (key: 'status' | 'node', value: string | undefined) => {
+  const setFilter = (key: 'status' | 'node' | 'account', value: string | undefined) => {
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -93,6 +85,20 @@ export function AccountsPage() {
       { replace: true },
     );
   };
+  const openDetail = useCallback(
+    (account: AccountView) => {
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set('account', account.accountId);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setParams],
+  );
+  const closeDetail = () => setFilter('account', undefined);
 
   const filtered = useMemo(() => {
     const text = keyword.trim().toLowerCase();
@@ -140,7 +146,7 @@ export function AccountsPage() {
   const actOnAccounts = bulkAction.mutate;
 
   const onRowAction = useCallback(
-    (action: RowAction, account: AccountView) => {
+    (action: AccountAction, account: AccountView) => {
       const { accountId } = account;
       switch (action) {
         case 'edit':
@@ -166,6 +172,7 @@ export function AccountsPage() {
           break;
         case 'health-check':
         case 'reset-health':
+        case 'probe-models':
           actOnAccounts({ action, accountIds: [accountId] });
           break;
         case 'delete':
@@ -174,17 +181,29 @@ export function AccountsPage() {
             content: '账号会从所在节点移除，控制面保存的凭据副本也会一并删除，无法恢复。',
             okText: '删除',
             danger: true,
-            onOk: () => deleteOne(accountId),
+            onOk: () =>
+              deleteOne(accountId).then(() => {
+                // 删除的正是详情里开着的账号：一并关掉详情
+                setParams(
+                  (prev) => {
+                    if (prev.get('account') !== accountId) return prev;
+                    const next = new URLSearchParams(prev);
+                    next.delete('account');
+                    return next;
+                  },
+                  { replace: true },
+                );
+              }),
           });
           break;
       }
     },
-    [showDialog, confirm, updateOne, deleteOne, actOnAccounts],
+    [showDialog, confirm, updateOne, deleteOne, actOnAccounts, setParams],
   );
 
   const columns = useMemo<TableColumnsType<AccountView>>(
     () => [
-      ...accountColumns({ showNode: true }),
+      ...accountColumns({ showNode: true, onOpen: openDetail }),
       {
         title: '操作',
         key: 'actions',
@@ -193,7 +212,7 @@ export function AccountsPage() {
           <Dropdown
             trigger={['click']}
             placement="bottomRight"
-            menu={{ items: rowMenu(account), onClick: ({ key }) => onRowAction(key as RowAction, account) }}
+            menu={{ items: accountMenuItems(account), onClick: ({ key }) => onRowAction(key as AccountAction, account) }}
           >
             <Button size="small" icon={<DownOutlined />} iconPlacement="end">
               操作
@@ -202,7 +221,7 @@ export function AccountsPage() {
         ),
       },
     ],
-    [onRowAction],
+    [onRowAction, openDetail],
   );
 
   // 某个模型在某个节点上已经没有账号可以处理：落到该节点的这类请求会失败
@@ -211,8 +230,34 @@ export function AccountsPage() {
     [accounts.data, nodes.data],
   );
 
+  // 模型检测发现不可用、但还没有禁用的模型。全部模型都失败的账号多半是账号本身有问题，另外提示，不建议逐个禁用
+  const probeFindings = useMemo(() => {
+    const toBlock: { account: AccountView; models: string[] }[] = [];
+    const broken: AccountView[] = [];
+    for (const account of accounts.data ?? []) {
+      const summary = probeSummary(account);
+      if (!summary || summary.failedAllowed.length === 0) continue;
+      if (summary.allFailed) broken.push(account);
+      else toBlock.push({ account, models: summary.failedAllowed });
+    }
+    return { toBlock, broken };
+  }, [accounts.data]);
+
+  const confirmProbe = () => {
+    const modelCount = modelCatalog(nodes.data, []).length;
+    confirm({
+      title: `检测选中的 ${selected.length} 个账号的模型？`,
+      content: `会用每个账号向每个模型各发一次最小请求${
+        modelCount > 0 ? `（${modelCount} 个模型）` : ''
+      }，消耗少量额度。同一个节点上的账号逐个检测，每个约需 1 分钟，结果会显示在“可用模型”一列和账号详情里。`,
+      okText: '开始检测',
+      onOk: () => bulkAction.mutateAsync({ action: 'probe-models', accountIds: selectedIds }).then(clearSelection),
+    });
+  };
+
   const current = dialog.value;
   const hasFilter = Boolean(keyword || status || nodeFilter);
+  const detail = detailId ? accounts.data?.find((account) => account.accountId === detailId) : undefined;
 
   return (
     <>
@@ -295,6 +340,14 @@ export function AccountsPage() {
                 <Button size="small" disabled={bulkAction.isPending} onClick={() => runBulk('disable')}>
                   停用
                 </Button>
+                <Button
+                  size="small"
+                  disabled={bulkAction.isPending || selected.length > MAX_PROBE_ACCOUNTS}
+                  title={selected.length > MAX_PROBE_ACCOUNTS ? `一次最多检测 ${MAX_PROBE_ACCOUNTS} 个账号` : undefined}
+                  onClick={confirmProbe}
+                >
+                  检测模型
+                </Button>
                 <Button size="small" disabled={bulkAction.isPending} onClick={() => runBulk('health-check')}>
                   健康检查
                 </Button>
@@ -341,6 +394,54 @@ export function AccountsPage() {
         />
       ) : null}
 
+      {probeFindings.toBlock.length > 0 ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title={`模型检测发现 ${probeFindings.toBlock.length} 个账号有模型不可用，但还没有禁用`}
+          description={
+            <>
+              {probeFindings.toBlock.map(({ account, models }) => (
+                <div key={account.accountId}>
+                  <Typography.Link onClick={() => openDetail(account)}>{account.name}</Typography.Link>：
+                  <span className="mono">{models.join('、')}</span>
+                </div>
+              ))}
+              <div style={{ marginTop: 4 }}>请求分到这些账号、又用到这些模型时会出错。禁用后，这类请求会交给其他账号处理。</div>
+            </>
+          }
+          action={
+            <Button
+              size="small"
+              type="primary"
+              loading={blockFailed.isPending}
+              onClick={() =>
+                blockFailed.mutate(
+                  probeFindings.toBlock.map(({ account, models }) => ({ accountId: account.accountId, models })),
+                )
+              }
+            >
+              禁用这些模型
+            </Button>
+          }
+        />
+      ) : null}
+      {probeFindings.broken.length > 0 ? (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="有账号在模型检测中所有模型都失败，多半是账号本身的问题（凭据失效、额度用完）"
+          description={probeFindings.broken.map((account, index) => (
+            <span key={account.accountId}>
+              {index > 0 ? '、' : ''}
+              <Typography.Link onClick={() => openDetail(account)}>{account.name}</Typography.Link>
+            </span>
+          ))}
+        />
+      ) : null}
+
       {accounts.isError ? <QueryError error={accounts.error} onRetry={() => void accounts.refetch()} /> : null}
 
       <Table<AccountView>
@@ -358,6 +459,14 @@ export function AccountsPage() {
         locale={{ emptyText: hasFilter ? '没有符合条件的账号' : '还没有账号，点击右上角“导入账号”添加' }}
       />
 
+      <AccountDetailDrawer
+        open={detailId !== undefined}
+        account={detail}
+        loading={accounts.isPending}
+        nodes={nodes.data}
+        onClose={closeDetail}
+        onAction={onRowAction}
+      />
       <ImportAccountsDialog open={importing} onClose={() => setImporting(false)} />
       <Dialog
         open={dialog.open}

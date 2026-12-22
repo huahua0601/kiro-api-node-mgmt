@@ -2,21 +2,27 @@ import {
   groupModels,
   modelBaseName,
   modelCoverageGaps,
+  probeSummary,
   type AccountView,
   type ModelGroup,
   type NodeView,
 } from '@kiro-mgmt/shared';
-import { Alert, Button, Checkbox, Flex, Form, Typography } from 'antd';
+import { Alert, Button, Checkbox, Flex, Form, Tag, Tooltip, Typography } from 'antd';
 import { useMemo, useState } from 'react';
 import { useSetAccountModels } from '../api/hooks';
 import { Hint } from './common';
 import { DialogFooter } from './Dialog';
+import { ProbeResult, ProbeStatus } from './modelProbe';
 
-/** 各节点上报的模型清单合在一起；账号已禁用但清单里没有的模型（例如镜像已不再提供）也列出来，方便恢复 */
+/**
+ * 各节点上报的模型清单合在一起；账号已禁用或检测过、但清单里没有的模型（例如镜像已不再提供）也列出来，
+ * 方便恢复和查看
+ */
 export function modelCatalog(nodes: readonly NodeView[] | undefined, accounts: readonly AccountView[]): ModelGroup[] {
   const names = [
     ...(nodes ?? []).flatMap((node) => node.container?.models ?? []),
     ...accounts.flatMap((account) => account.blockedModels ?? []),
+    ...accounts.flatMap((account) => (account.modelProbe?.results ?? []).map((result) => result.model)),
   ];
   return groupModels(names);
 }
@@ -36,10 +42,15 @@ interface AccountModelsFormProps {
  * 设置一个或多个账号可以处理哪些模型。取消勾选的模型不会再分给这些账号。
  * 多个账号的设置不一致时复选框显示为半选，只有动过的模型才会被修改。
  */
-export function AccountModelsForm({ accounts, allAccounts, nodes, onClose, onDone }: AccountModelsFormProps) {
+export function AccountModelsForm({ accounts: picked, allAccounts, nodes, onClose, onDone }: AccountModelsFormProps) {
   const save = useSetAccountModels();
   /** 本次动过的模型：true 可用，false 禁用 */
   const [choices, setChoices] = useState<Record<string, boolean>>({});
+  // 对话框打开期间账号数据还在刷新（例如模型检测的结果回来了），用最新的
+  const accounts = useMemo(
+    () => picked.map((account) => allAccounts.find((item) => item.accountId === account.accountId) ?? account),
+    [picked, allAccounts],
+  );
 
   const catalog = useMemo(() => modelCatalog(nodes, accounts), [nodes, accounts]);
   const blockedBy = useMemo(
@@ -94,6 +105,19 @@ export function AccountModelsForm({ accounts, allAccounts, nodes, onClose, onDon
   const single = accounts.length === 1 ? accounts[0] : undefined;
   const mixed = catalog.some((group) => initial(group.name) === undefined);
 
+  // 模型检测的结果：单个账号时逐个模型显示结论，多个账号时显示各模型在几个账号上不可用
+  const probed = accounts.some((account) => (account.modelProbe?.results?.length ?? 0) > 0);
+  const singleResults = useMemo(
+    () => new Map((single?.modelProbe?.results ?? []).map((result) => [result.model, result])),
+    [single],
+  );
+  const failedBy = (name: string): AccountView[] =>
+    accounts.filter((account) => account.modelProbe?.results?.some((result) => result.model === name && !result.ok));
+  const singleSummary = single ? probeSummary(single) : undefined;
+  /** 检测不可用、现在还勾选着的模型 */
+  const failedChecked =
+    singleSummary && !singleSummary.allFailed ? singleSummary.failed.filter((name) => allowed(name) !== false) : [];
+
   return (
     <Form layout="vertical" onFinish={submit}>
       <Typography.Paragraph type="secondary">
@@ -122,25 +146,56 @@ export function AccountModelsForm({ accounts, allAccounts, nodes, onClose, onDon
               全部设为可用
             </Button>
           </Flex>
+          {single && (probed || single.probing) ? (
+            <Flex justify="space-between" align="center" gap={8} wrap style={{ marginBottom: 8 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                <ProbeStatus account={single} />
+              </Typography.Text>
+              {failedChecked.length > 0 ? (
+                <Button
+                  size="small"
+                  type="link"
+                  onClick={() =>
+                    setChoices((prev) => ({ ...prev, ...Object.fromEntries(failedChecked.map((name) => [name, false])) }))
+                  }
+                >
+                  取消勾选检测不可用的 {failedChecked.length} 个
+                </Button>
+              ) : null}
+            </Flex>
+          ) : null}
           <div className="model-choices">
             {catalog.map((group) => {
               const state = allowed(group.name);
               const aliases = group.ids.filter((id) => id !== group.name);
+              const failing = single ? [] : failedBy(group.name);
               return (
-                <Checkbox
-                  key={group.name}
-                  checked={state === true}
-                  indeterminate={state === undefined}
-                  onChange={(event) => setChoices((prev) => ({ ...prev, [group.name]: event.target.checked }))}
-                >
-                  <span className="mono">{group.name}</span>
-                  {aliases.length > 0 ? (
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      {' '}
-                      含 {aliases.join('、')}
-                    </Typography.Text>
+                <Flex key={group.name} justify="space-between" align="center" gap={8}>
+                  <Checkbox
+                    checked={state === true}
+                    indeterminate={state === undefined}
+                    onChange={(event) => setChoices((prev) => ({ ...prev, [group.name]: event.target.checked }))}
+                  >
+                    <span className="mono">{group.name}</span>
+                    {aliases.length > 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {' '}
+                        含 {aliases.join('、')}
+                      </Typography.Text>
+                    ) : null}
+                  </Checkbox>
+                  {single && probed ? (
+                    <span className="model-choice-probe">
+                      <ProbeResult result={singleResults.get(group.name)} />
+                    </span>
+                  ) : failing.length > 0 ? (
+                    <Tooltip title={`检测不可用的账号：${failing.map((account) => account.name).join('、')}`}>
+                      <Tag color="error" style={{ marginInlineEnd: 0 }}>
+                        {failing.length} 个账号不可用
+                      </Tag>
+                    </Tooltip>
                   ) : null}
-                </Checkbox>
+                </Flex>
               );
             })}
           </div>

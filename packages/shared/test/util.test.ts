@@ -12,6 +12,8 @@ import {
   nodeStatusOf,
   pickCheckModel,
   parseManagedCredPath,
+  probeSummary,
+  probeTargets,
   stableStringify,
   type AccountRecord,
   type NodeRecord,
@@ -246,5 +248,36 @@ describe('account models', () => {
     expect(modelCoverageGaps([account('i-9', ['claude-opus-4-7'])], [{ nodeId: 'i-9', name: '' }])).toEqual([
       { nodeId: 'i-9', nodeName: 'i-9', models: ['claude-opus-4-7'] },
     ]);
+  });
+});
+
+describe('model probing', () => {
+  it('probes each model once, by its base name when the image lists it', () => {
+    expect(
+      probeTargets(['claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-7', 'custom-20250101']),
+    ).toEqual(['claude-haiku-4-5', 'claude-opus-4-7', 'custom-20250101']);
+    expect(probeTargets(undefined)).toEqual([]);
+  });
+
+  it('summarizes the last probe against the models the account has blocked', () => {
+    const results = [
+      { model: 'claude-haiku-4-5', ok: true },
+      { model: 'claude-opus-4-7', ok: false, message: 'HTTP 400' },
+      { model: 'claude-sonnet-4-5', ok: false, message: 'HTTP 400' },
+      { model: 'gpt-5.6-luna', ok: true },
+    ];
+    const probe = { requestedAt: '2026-06-01T00:00:00.000Z', finishedAt: '2026-06-01T00:01:00.000Z', results };
+    expect(probeSummary({ blockedModels: ['claude-opus-4-7', 'gpt-5.6-luna'], modelProbe: probe })).toEqual({
+      ok: 2,
+      failed: ['claude-opus-4-7', 'claude-sonnet-4-5'],
+      // opus 已经禁用了，只剩 sonnet 需要处理
+      failedAllowed: ['claude-sonnet-4-5'],
+      recovered: ['gpt-5.6-luna'],
+      allFailed: false,
+    });
+    expect(probeSummary({ modelProbe: { ...probe, results: results.filter((item) => !item.ok) } })?.allFailed).toBe(true);
+    // 没有结果（没测过，或一个模型都没测完）
+    expect(probeSummary({})).toBeUndefined();
+    expect(probeSummary({ modelProbe: { requestedAt: probe.requestedAt, results: [] } })).toBeUndefined();
   });
 });

@@ -155,14 +155,15 @@ export class AppApi {
     await this.request('POST', `/api/providers/${KIRO_PROVIDER_TYPE}/${uuid}/${enabled ? 'enable' : 'disable'}`);
   }
 
-  async healthCheck(uuid: string): Promise<{ healthy: boolean; message?: string }> {
-    const data = await this.request<{ healthy?: boolean; message?: string }>(
+  /** 用号池条目当前的检查模型发一次最小请求；modelName 是实际用的模型 */
+  async healthCheck(uuid: string): Promise<{ healthy: boolean; message?: string; modelName?: string }> {
+    const data = await this.request<{ healthy?: boolean; message?: string; modelName?: string | null }>(
       'POST',
       `/api/providers/${KIRO_PROVIDER_TYPE}/${uuid}/health-check`,
       undefined,
       90_000,
     );
-    return { healthy: data.healthy === true, message: data.message };
+    return { healthy: data.healthy === true, message: data.message, modelName: data.modelName ?? undefined };
   }
 
   async reloadConfig(): Promise<void> {

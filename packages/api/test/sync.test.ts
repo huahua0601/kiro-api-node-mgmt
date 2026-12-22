@@ -16,7 +16,8 @@ process.env.AGENT_SHA256 = 'abc';
 
 const { handleSync } = await import('../src/lib/sync');
 const { moveAccount } = await import('../src/lib/accounts');
-const { setAccountModels } = await import('../src/lib/routesAccounts');
+const { probeAccountModels, setAccountModels } = await import('../src/lib/routesAccounts');
+const { toAccountView } = await import('../src/lib/accounts');
 
 const image = { ref: 'repo@sha256:1111', label: 'v1', source: 'ecr' as const };
 let world: World;
@@ -294,5 +295,107 @@ describe('setAccountModels', () => {
     ).rejects.toMatchObject({ status: 400 });
     expect(world.accounts.get('a1')!.blockedModels).toEqual(['claude-opus-4-7']);
     expect(world.accounts.get('a2')!.blockedModels).toEqual(['claude-opus-4-7', 'claude-sonnet-4-5']);
+  });
+});
+
+describe('model probing', () => {
+  const models = ['claude-haiku-4-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-7', 'claude-sonnet-4-5'];
+  const running = { state: 'running' as const, image: image.ref, healthy: true, apiReady: true };
+
+  beforeEach(() => {
+    Object.assign(world.nodes.get('i-1')!, { container: { ...running, models }, lastSeenAt: new Date().toISOString() });
+  });
+
+  it('queues one command per account with each model listed once, and skips accounts that cannot be probed', async () => {
+    const online = world.addAccount({ accountId: 'a1', nodeId: 'i-1' });
+    const offline = world.addAccount({ accountId: 'a2', nodeId: 'i-2' });
+    const unassigned = world.addAccount({ accountId: 'a3' });
+
+    const result = await probeAccountModels([online, offline, unassigned], world.nodes, 'tester');
+    expect(result.affected).toBe(1);
+    expect(result.message).toContain('2 个不在在线节点上');
+    const commands = world.nodes.get('i-1')!.commands!;
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({
+      type: 'probe-models',
+      accountId: 'a1',
+      models: ['claude-haiku-4-5', 'claude-opus-4-7', 'claude-sonnet-4-5'],
+    });
+    expect(world.accounts.get('a1')!.modelProbe).toMatchObject({ requestedBy: 'tester', pendingId: commands[0]!.id });
+    expect(toAccountView(world.accounts.get('a1')!, world.nodes).probing).toBe(true);
+    expect(world.accounts.get('a2')!.modelProbe).toBeUndefined();
+
+    // 已经在检测中的账号不重复下发
+    const again = await probeAccountModels([world.accounts.get('a1')!], world.nodes, 'tester');
+    expect(again.affected).toBe(0);
+    expect(again.message).toContain('1 个已经在检测中');
+    expect(world.nodes.get('i-1')!.commands).toHaveLength(1);
+  });
+
+  it('refuses to probe too many accounts at once', async () => {
+    const many = Array.from({ length: 21 }, (_, index) => world.addAccount({ accountId: `m${index}`, nodeId: 'i-1' }));
+    await expect(probeAccountModels(many, world.nodes, 'tester')).rejects.toMatchObject({ status: 400 });
+    expect(world.nodes.get('i-1')!.commands ?? []).toHaveLength(0);
+  });
+
+  it('stores the results the node sends back under base model names and clears the pending mark', async () => {
+    const account = world.addAccount({ accountId: 'a1', nodeId: 'i-1' });
+    await probeAccountModels([account], world.nodes, 'tester');
+    const command = world.nodes.get('i-1')!.commands![0]!;
+
+    const response = await handleSync(
+      'i-1',
+      request([report('a1', 1, account.credHash)], {
+        container: { ...running, models },
+        commandResults: [
+          {
+            id: command.id,
+            ok: true,
+            probe: [
+              { model: 'claude-opus-4-7', ok: false, message: 'Request failed with status code 400', ms: 180.4 },
+              { model: 'claude-sonnet-4-5', ok: true, ms: 1500 },
+              // 用别名测的模型记到规范名下
+              { model: 'claude-haiku-4-5-20251001', ok: true, ms: 900 },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(response.commands).toEqual([]);
+    const stored = world.accounts.get('a1')!;
+    expect(stored.modelProbe).toMatchObject({
+      requestedBy: 'tester',
+      nodeId: 'i-1',
+      results: [
+        { model: 'claude-opus-4-7', ok: false, message: 'Request failed with status code 400', ms: 180 },
+        { model: 'claude-sonnet-4-5', ok: true, ms: 1500 },
+        { model: 'claude-haiku-4-5', ok: true, ms: 900 },
+      ],
+    });
+    expect(stored.modelProbe!.pendingId).toBeUndefined();
+    expect(stored.modelProbe!.error).toBeUndefined();
+    expect(stored.modelProbe!.finishedAt! >= stored.modelProbe!.requestedAt).toBe(true);
+    expect(toAccountView(stored, world.nodes).probing).toBeUndefined();
+    const event = world.events.find((item) => item.type === 'node.command.probe-models')!;
+    expect(event).toMatchObject({ level: 'warn', accountId: 'a1' });
+    expect(event.message).toContain('3 个模型中 2 个可用，不可用：claude-opus-4-7');
+  });
+
+  it('keeps what was measured when the probe is cut short', async () => {
+    const account = world.addAccount({ accountId: 'a1', nodeId: 'i-1' });
+    await probeAccountModels([account], world.nodes, 'tester');
+    const command = world.nodes.get('i-1')!.commands![0]!;
+    await handleSync(
+      'i-1',
+      request([report('a1', 1, account.credHash)], {
+        commandResults: [
+          { id: command.id, ok: false, message: '管理接口超时', probe: [{ model: 'claude-opus-4-7', ok: true }] },
+        ],
+      }),
+    );
+    expect(world.accounts.get('a1')!.modelProbe).toMatchObject({
+      error: '管理接口超时',
+      results: [{ model: 'claude-opus-4-7', ok: true }],
+    });
   });
 });

@@ -13,6 +13,7 @@ interface EventsTableProps {
   /** 账号 ID → 名称；查不到时显示 ID */
   accountNames?: Map<string, string>;
   hideNode?: boolean;
+  hideAccount?: boolean;
   /** false 表示不分页 */
   pageSize?: number | false;
   /** 点击账号时的处理；不传则跳转到事件页并按该账号筛选 */
@@ -26,6 +27,7 @@ export function EventsTable({
   nodeNames,
   accountNames,
   hideNode,
+  hideAccount,
   pageSize = 20,
   onAccountClick,
   emptyText = '暂无事件',
@@ -79,6 +81,7 @@ export function EventsTable({
           ),
       });
     }
+    if (hideAccount) return list;
     list.push({
       title: '账号',
       dataIndex: 'accountId',
@@ -98,7 +101,7 @@ export function EventsTable({
       },
     });
     return list;
-  }, [hideNode, nodeNames, accountNames, onAccountClick]);
+  }, [hideNode, hideAccount, nodeNames, accountNames, onAccountClick]);
 
   return (
     <Table<EventRecord>
@@ -107,7 +110,7 @@ export function EventsTable({
       columns={columns}
       dataSource={events}
       loading={loading}
-      scroll={{ x: 960 }}
+      scroll={{ x: hideAccount ? 640 : 960 }}
       locale={{ emptyText }}
       pagination={
         pageSize === false

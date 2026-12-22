@@ -190,6 +190,21 @@ body {
   border-radius: 6px;
 }
 
+.model-choice-probe {
+  flex: none;
+  font-size: 12px;
+}
+
+/* ───────── 账号详情 ───────── */
+
+.detail-section {
+  margin-top: 24px;
+}
+
+.detail-section-head {
+  margin-bottom: 10px;
+}
+
 .usage-cell {
   min-width: 150px;
   max-width: 220px;
