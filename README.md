@@ -248,6 +248,8 @@ curl https://<统一出口>/v1/messages \
   -d '{"model":"claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
+每次调用的响应里带有本次消耗的 Kiro credit（需要 AIClient2API 镜像 `3.8.2-2fbedfc` 或更新）：Claude 和 OpenAI 格式在 `usage.credits_used`，Gemini 格式在 `usageMetadata.creditsUsed`。流式响应中它和 token 用量一起出现在结尾（Claude 的 `message_delta`、OpenAI 的最后一个 chunk、Responses 的 `response.completed`）。数值来自 Kiro 上游的计费事件；上游没有返回时不带这个字段。Playground 的结果里也会显示。
+
 ### 日常操作
 
 | 操作 | 位置 | 说明 |

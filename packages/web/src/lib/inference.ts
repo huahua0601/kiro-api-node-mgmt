@@ -24,6 +24,8 @@ export interface ChatRequest {
 export interface Usage {
   inputTokens?: number;
   outputTokens?: number;
+  /** 本次调用消耗的 Kiro credit；节点没有返回时为空 */
+  credits?: number;
 }
 
 export interface ChatResult {
@@ -135,6 +137,8 @@ function readUsage(usage: unknown, into: Usage): void {
   const output = asNumber(usage.output_tokens) ?? asNumber(usage.completion_tokens);
   if (input !== undefined) into.inputTokens = input;
   if (output !== undefined) into.outputTokens = output;
+  const credits = asNumber(usage.credits_used);
+  if (credits !== undefined) into.credits = credits;
 }
 
 /** 把一个流式事件合并进累计结果 */

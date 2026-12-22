@@ -77,7 +77,7 @@ function ResultSummary({ result }: { result: ChatResult }) {
   let state = <Tag color="success">成功</Tag>;
   if (result.aborted) state = <Tag>已停止</Tag>;
   else if (!result.ok) state = <Tag color="error">失败</Tag>;
-  const { inputTokens, outputTokens } = result.usage;
+  const { inputTokens, outputTokens, credits } = result.usage;
   return (
     <Descriptions
       size="small"
@@ -95,6 +95,7 @@ function ResultSummary({ result }: { result: ChatResult }) {
               ? '—'
               : `${formatNumber(inputTokens, 0)} / ${formatNumber(outputTokens, 0)}`,
         },
+        { key: 'credits', label: '消耗 Credit', children: credits === undefined ? '—' : formatNumber(credits, 6) },
         { key: 'stop', label: '结束原因', children: result.stopReason ?? '—' },
       ]}
     />
